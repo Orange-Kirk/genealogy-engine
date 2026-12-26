@@ -38,6 +38,7 @@ from .descendant_fan import _pack
 from .descendant_layout import PlateChart
 from .publication_privacy import is_restricted, is_withheld
 from .radial import EPS, LabelRow, Wedge, fit_label
+from .year_text import count_years, explains_signs, narrow_years, short_years
 
 MAX_GENERATIONS = 12
 FAN_LINEAGES = ("accent", "gold", "branch-3", "branch-4", "branch-5", "branch-6", "branch-7", "branch-8")
@@ -237,11 +238,12 @@ class _FanLayout:
         self.plate = Plate(fmt, fonts)
         self.pad = em(fmt.min_pt) * 0.35
         self.number_only: List[FanSlot] = []
+        self.years_left_out = 0
 
     def number_text(self, slot: FanSlot) -> str:
         return f"{self.fan.prefix}\u00a0{slot.number}" if slot.number is not None else ""
 
-    def variants(self, slot: FanSlot, size: float) -> List[List[LabelRow]]:
+    def variants(self, slot: FanSlot, size: float, dated_only: bool = False) -> List[List[LabelRow]]:
         """Labels from the fullest to the barest, at name size `size`."""
         det = max(self.fmt.min_pt, round(size * 0.74, 2))
         num = (self.number_text(slot), "sans", det, "regular", "ink-soft", 0.0)
@@ -251,6 +253,7 @@ class _FanLayout:
             return [[num, (slot.name, "serif", size, "italic", "ink-soft", 0.0)]]
         ref = (f"= {self.fan.prefix}\u00a0{slot.repeat_of}", "sans", det, "regular", "accent", 0.0)
         out: List[List[LabelRow]] = []
+        undated: List[List[LabelRow]] = []
         style = "regular" if slot.kind == "repeat" else "bold"
         for lines in (1, 2, 3):
             wrapped = self.plate.wrap(slot.name, "serif", size, 1e9 if lines == 1 else self._wrap_width(slot, size,
@@ -262,8 +265,14 @@ class _FanLayout:
             tail = [ref] if slot.kind == "repeat" else ([(slot.years, "sans", det, "regular", "ink-soft", 0.0)]
                                                          if slot.years else [])
             out.append([num] + names + tail)
+            if slot.kind != "repeat" and narrow_years(slot.years) != [slot.years]:
+                for rows in ([short_years(slot.years)], narrow_years(slot.years)):
+                    out.append([num] + names + [(row, "sans", det, "regular", "ink-soft", 0.0) for row in rows])
             if slot.kind != "repeat" and slot.years:
-                out.append([num] + names)
+                undated.append([num] + names)
+                if narrow_years(slot.years) == [slot.years]:
+                    out.append(undated.pop())
+        out += undated if not dated_only else []
         if slot.kind == "repeat":
             out.append([num, ref])
         return out
@@ -327,8 +336,11 @@ class _FanLayout:
                 continue
             cap = sizes[min(len(sizes) - 1, 4 + w.gen)]
             placed = None
-            for size in [x for x in sizes if x <= cap + EPS]:
-                variants = self.variants(slot, size) if w.kind != "centre" else self.centre_rows(slot, size)
+            # A rough year is wider. It goes only when no size of type leaves room for it.
+            rough = w.kind != "centre" and slot.kind != "repeat" and narrow_years(slot.years) != [slot.years]
+            tries = [(x, dated) for dated in ((True, False) if rough else (False,)) for x in sizes if x <= cap + EPS]
+            for size, dated in tries:
+                variants = self.variants(slot, size, dated) if w.kind != "centre" else self.centre_rows(slot, size)
                 for rows in variants:
                     placed = fit_label(w, rows, plate.measure, self.pad)
                     if placed:
@@ -343,6 +355,8 @@ class _FanLayout:
             if not placed:
                 raise Fit()
             w.labels = placed
+            if slot.kind != "repeat" and slot.years and slot not in self.number_only:
+                self.years_left_out += not any(count_years(t.text) for t in placed)
         if self.number_only and not legend:
             raise _NeedLegend()
         if self.number_only:
@@ -362,9 +376,8 @@ class _FanLayout:
                                       else 1e9, "bold", max_lines=lines)
             if wrapped:
                 rows = [num] + [(line, "serif", size, "bold", "ink", 0.0) for line in wrapped]
-                if slot.years:
-                    rows.append((slot.years, "sans", det, "regular", "ink-soft", 0.0))
-                out.append(rows)
+                for years in dict.fromkeys(((slot.years,), (short_years(slot.years),), tuple(narrow_years(slot.years)))):
+                    out.append(rows + [(row, "sans", det, "regular", "ink-soft", 0.0) for row in years if row])
         return out
 
     def legend(self, x: float, width: float, top: float, bottom: float) -> None:
@@ -419,6 +432,7 @@ def _notes(fan: AncestorFan, depth: int) -> List[str]:
     return out
 
 
+@explains_signs
 def layout_fan(fan: AncestorFan, layout: str = "poster", theme: Optional[str] = None, auto: bool = True) -> Sheet:
     """Lay the ancestor fan out at final size: as many of its generations as fit at the minimum type size with
     `auto`, else exactly its generations or ChartDoesNotFit."""
@@ -433,7 +447,8 @@ def layout_fan(fan: AncestorFan, layout: str = "poster", theme: Optional[str] = 
         page = None
         for legend in (False, True):
             try:
-                page = _FanLayout(fan, fmt, fonts, depth).build(_notes(fan, depth), legend)
+                made = _FanLayout(fan, fmt, fonts, depth)
+                page = made.build(_notes(fan, depth), legend)
                 break
             except _NeedLegend:
                 continue
@@ -446,8 +461,10 @@ def layout_fan(fan: AncestorFan, layout: str = "poster", theme: Optional[str] = 
             warnings.append(f"Showing {depth} of the {fan.generations} generations of ancestors so the type stays at "
                             f"{fmt.min_pt} pt or larger.")
         min_pt = min(t.size_pt for t in page.texts)
-        return Sheet(fmt.name, [page], (int(fmt.width), int(fmt.height)), fmt.bleed, depth, min_pt,
-                     PlateChart(fan.title, fan.locale, fan.project_name, fan.audience), fonts, warnings)
+        sheet = Sheet(fmt.name, [page], (int(fmt.width), int(fmt.height)), fmt.bleed, depth, min_pt,
+                      PlateChart(fan.title, fan.locale, fan.project_name, fan.audience), fonts, warnings)
+        sheet.years_left_out = made.years_left_out
+        return sheet
     fitting = None
     if not auto:
         for d in range(want - 1, 0, -1):

@@ -31,6 +31,7 @@ from .descendants import DCard, DescendantChart, DNode, _descendants, build_desc
 from .organic_layout import Arrangement, Node, Tune, arrange, tunes
 from .publication_privacy import is_withheld
 from .wing_layout import footer_surnames, wing_strings
+from .year_text import count_years, explains_signs, narrow_years, short_years
 
 # The four family lines, father's before mother's, and the descendants.
 _COLORS = {"line": COLORS["line"], "desc": BRANCH_COLORS[4],
@@ -193,7 +194,11 @@ def _person_texts(name: str, years: str, number: str = "", given: str = "", part
         if years and not number:
             out.append((given, _short(years)))
     out.append((" \u00b7 ".join(p for p in (row(given or name, _short(years)), number) if p),))
-    return list(dict.fromkeys(out))
+    # Each text with words is followed by the same one with signs, before anything is left out.
+    # Where even they are too wide, the years break after the dash.
+    return list(dict.fromkeys(tuple(r for text in rows for r in split(text)) for rows in out
+                              for split in (lambda t: [t], lambda t: [short_years(t)],
+                                            lambda t: narrow_years(t) if t == years else [short_years(t)])))
 
 
 class _Builder:
@@ -616,6 +621,41 @@ def _fit(family: _Family, fmt: PlateFormat, theme: Optional[str], shape: str, pa
     return None
 
 
+def _without_years(sheet: _Attempt) -> List[str]:
+    """The dots whose text on the sheet has fewer years than the full one."""
+    return [n.ask.id for n in sheet.names
+            if count_years(" ".join(line[0] for line in n.lines)) < count_years(" ".join(n.ask.texts[0]))]
+
+
+def _with_more_years(made: _Attempt, family: _Family, fmt: PlateFormat, theme: Optional[str], shape: str) -> _Attempt:
+    """The sheet, or one of the same size that prints more years: those who lost theirs choose first, then with signs
+    instead of words for everybody."""
+    best, lost = made, _without_years(made)
+    words = {key: entry.texts for key, entry in family.entries.items()}
+    signs = {key: [rows for rows in texts if all(short_years(row) == row for row in rows)] or texts
+             for key, texts in words.items()}
+    try:
+        for texts in (words, signs) if signs != words else (words,):
+            for key, entry in family.entries.items():
+                entry.texts = texts[key]
+            first: Counter = Counter(lost)
+            for tune in tunes(bool(family.down and family.down.kids))[:6]:   # later ones rarely save another year
+                if not lost:
+                    return best
+                try:
+                    sheet = _Attempt(family, fmt, theme, shape, tune, first)
+                except Fit:
+                    continue
+                left = _without_years(sheet)
+                if not _missing(sheet) and len(left) < len(lost):
+                    best, lost = sheet, left
+                first.update([*sheet.unnamed, *left])
+    finally:
+        for key, entry in family.entries.items():
+            entry.texts = words[key]
+    return best
+
+
 # Selection -------------------------------------------------------------------------------------------------------
 
 
@@ -851,12 +891,19 @@ def layout_organic(con: sqlite3.Connection, kind: str, person: str, shape: str, 
     # The children alone say nothing about the depth below them, and measuring it walks the whole tree.
     selection = _Selection(con, kind, person, partner, shape, want, want_down, locale, audience,
                            measure=kind != "couple" or descendants is not None, name_living=name_living)
+    return _lay_out(selection, layout, theme, generations is not None, (want, want_down))
+
+
+@explains_signs
+def _lay_out(selection: _Selection, layout: str, theme: Optional[str], exact: bool, wanted: Tuple[int, int]) -> Sheet:
+    """The sheet for a finished selection, which a second pass uses again."""
+    kind, shape, audience = selection.kind, selection.shape, selection.audience
     up, down = selection.depth_up, selection.depth_down
     fmt, scale = _format(layout)
     floor = f"{fmt.min_pt * scale:g}"
-    for u, d in _depths(up, down, generations is not None):
+    for u, d in _depths(up, down, exact):
         family, facts = selection.family(u, d)
-        made = _fit(family, fmt, theme, shape, patient=generations is not None)
+        made = _fit(family, fmt, theme, shape, patient=exact)
         if made is None:
             continue
         for growth in _GROWTH[1:] if kind == "couple" and layout != "page" else ():
@@ -865,6 +912,7 @@ def layout_organic(con: sqlite3.Connection, kind: str, person: str, shape: str, 
             if grown is None:
                 break
             made, fmt, scale = grown, larger, larger_scale
+        made = _with_more_years(made, family, fmt, theme, shape)
         chart = selection.chart
         warnings = list(chart.warnings)
         for drawn, asked, what in ((u, up, "ancestor generations"), (d, down, "generations of descendants")):
@@ -879,9 +927,10 @@ def layout_organic(con: sqlite3.Connection, kind: str, person: str, shape: str, 
                       warnings + small_tree_warnings(fmt, [laid_out]))
         entries = family.entries.values()
         sheet.unnamed = made.unnamed
+        sheet.years_left_out = len(_without_years(made))
         sheet.placed = made.names if scale == 1.0 else [_printed_name(n, scale) for n in made.names]
         sheet.descendant_generations = d
-        sheet.requested = (want, want_down)
+        sheet.requested = wanted
         sheet.continued = facts["continued"]
         sheet.selection, sheet.descendants = selection, facts["dchart"]
         sheet.shown = {p.person_id for p in [*entries, *made.printed] if p.person_id}

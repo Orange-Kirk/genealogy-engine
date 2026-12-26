@@ -15,6 +15,7 @@ from .book_themes import get_theme
 from .chart_text import ellipsize, family_for, line_height_mm, width_mm, wrap
 from .couple_chart import (Card, ChartDoesNotFit, CoupleChart, chart_strings, children_label, generations_label,
                            living_shown, privacy_notes)
+from .year_text import add_legend, explains_signs, fitting_years
 
 EPS = 0.01
 
@@ -357,7 +358,11 @@ class _Builder:
         if card.number is not None:
             top = self.ref(card.number)
             if compact and card.years and card.kind == "person":
-                rows.append(("sans", det, "regular", "ink-soft", f"{top} \u00b7 {card.years}", "start", tag))
+                room = inner - (self.measure(tag + " ", "sans", det) if tag else 0.0)
+                text = fitting_years(f"{top} \u00b7 {card.years}", lambda t: self.measure(t, "sans", det), room)
+                if text != f"{top} \u00b7 {card.years}" and self.measure(text, "sans", det) > room:
+                    text = text.replace(" \u00b7 ", "\u00b7")   # a last millimetre for a rough year
+                rows.append(("sans", det, "regular", "ink-soft", text, "start", tag))
             else:
                 rows.append(("mono", self.label_pt(det), "regular", "ink-soft", top, "start", tag))
         if card.kind == "withheld":
@@ -374,7 +379,8 @@ class _Builder:
                          self.s["repeat"].format(ref=self.ref(card.repeat_of)), "start", ""))
             return rows
         if card.years and not (compact and card.number is not None):
-            rows.append(("sans", det, "regular", "ink", card.years, "start", ""))
+            rows.append(("sans", det, "regular", "ink", fitting_years(card.years, lambda t: self.measure(t, "sans", det), inner),
+                         "start", ""))
         if card.place and not compact:
             fam = family_for(self.fonts["sans"])
             lines = wrap(card.place, fam, det, inner, max_lines=3)
@@ -528,10 +534,10 @@ class _Builder:
             notes_x = f.margin
             width = f.page_w - f.gutter - f.margin
         y = top + 1 if f.name == "poster" else top + 0.5
-        for note in self.notes():
-            for line in self.wrapped(note, "sans", size, width, max_lines=4):
-                self.add_text(line, notes_x, y, "sans", size, "ink-soft")
-                y += self.lh(size)
+        lines = [line for note in self.notes() for line in self.wrapped(note, "sans", size, width, max_lines=4)]
+        for line in add_legend(lines, lambda t: self.measure(t, "sans", size) <= width):
+            self.add_text(line, notes_x, y, "sans", size, "ink-soft")
+            y += self.lh(size)
         if y > f.height - f.bottom + EPS:
             raise _Fit()
 
@@ -758,6 +764,7 @@ def _attempt(chart: CoupleChart, fmt: Format, fonts: Dict[str, str],
     return None
 
 
+@explains_signs
 def layout_chart(chart: CoupleChart, layout: str = "poster", theme: Optional[str] = None,
                  auto: bool = True) -> Sheet:
     """Lay the chart out at final size. With `auto`, use the most generations (up to the chart's) that fit at the

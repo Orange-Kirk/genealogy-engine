@@ -29,6 +29,7 @@ from .couple_layout import EPS, Box, Line, Page, Sheet, _fonts
 from .descendant_layout import PlateChart, generations_label
 from .descendants import DescendantChart, DNode, build_descendants
 from .publication_privacy import is_restricted, is_withheld
+from .year_text import explains_signs, fitting_years, short_years
 
 DEFAULT_UP = 2
 DEFAULT_DOWN = 2
@@ -276,7 +277,8 @@ class _Composer:
             raise Fit()
         out: List[Row] = [("serif", p.name_pt, style, color, line) for line in lines]
         if card.years:
-            out.append(("sans", p.det_pt, "regular", "ink-soft", card.years))
+            years = fitting_years(card.years, lambda t: plate.measure(t, "sans", p.det_pt), inner)
+            out.append(("sans", p.det_pt, "regular", "ink-soft", years))
         ref = self.ref(card)
         if ref:
             out.append(("sans", p.det_pt, "regular", "accent", ref))
@@ -621,12 +623,15 @@ def _natural(plate: Plate, cards: Sequence[Any], name_pt: float, det: float) -> 
         if c.name:
             longest = max(longest, plate.measure(c.name, "serif", name_pt, "bold"))
             word = max(word, max(plate.measure(w, "serif", name_pt, "bold") for w in _WORDS.findall(c.name)))
-        for text in (c.years, "= 0000.0.0"):
+        for text in (short_years(c.years), "= 0000.0.0"):
             if text:
                 extra = max(extra, plate.measure(text, "sans", det))
+        if c.years:
+            longest = max(longest, plate.measure(c.years, "sans", det))
     return max(longest, word, extra) + frame, max(word, extra) + frame
 
 
+@explains_signs
 def layout_hourglass(chart: Hourglass, layout: str = "poster", theme: Optional[str] = None) -> Sheet:
     """Lay the hourglass out at final size: the largest type and widest cards that fit, then fewer descendant
     generations, then fewer ancestor generations. Never below the format's minimum type size."""
@@ -669,6 +674,9 @@ def layout_hourglass(chart: Hourglass, layout: str = "poster", theme: Optional[s
                               warnings)
                 sheet.descendant_generations = down
                 sheet.people_ids = sorted(comp.drawn)
+                # The unboxed last generation has first names only.
+                sheet.years_left_out = len({n.card.person_id for n in chart.descendants.root.walk()
+                                            if down >= 2 and n.card.gen == down and n.card.years and n.card.person_id})
                 return sheet
     raise ChartDoesNotFit(f"The hourglass does not fit the {layout} at {fmt.min_pt} pt or larger. "
                           "Use the poster layout or fewer generations.")

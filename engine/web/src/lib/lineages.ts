@@ -10,6 +10,7 @@ import { isOwnRole, placesPerson } from './roles.ts';
 import { mvcrCoverage } from './mvcrCoverage.ts';
 import { inseeCoverage } from './inseeCoverage.ts';
 import { surnameView, type SurnameGeo } from './surname.ts';
+import { YEAR_COLUMNS, personYears, yearWord } from './yearText.ts';
 import frGeo from '../data/geo/fr-departements.json' with { type: 'json' };
 import czGeo from '../data/geo/cz-orp.json' with { type: 'json' };
 
@@ -20,15 +21,6 @@ function parseJson<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-function fmtYears(extra: Record<string, any>, by: number | null, dy: number | null, living: boolean): string {
-  if (living) return by ? `* ${by}` : '';
-  if (extra.years_text) return String(extra.years_text);
-  if (by && dy) return `${by}–${dy}`;
-  if (by) return `* ${by}`;
-  if (dy) return `† ${dy}`;
-  return '';
 }
 
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -67,7 +59,7 @@ export function getLineagePageData(lineSlug: string, dbPath?: string) {
     const ancRows = db.prepare(`
       SELECT p.id, p.slug, p.full_name, p.sex, p.extra_json,
              pc.primary_kekule, pc.all_kekules_json, pc.derived_status,
-             pc.birth_year, pc.death_year, pc.birth_place_id, pc.is_living
+             ${YEAR_COLUMNS}, pc.birth_place_id, pc.is_living
       FROM persons p
       JOIN person_computed pc ON pc.person_id = p.id
       WHERE pc.is_direct_ancestor = 1
@@ -171,7 +163,7 @@ export function getLineagePageData(lineSlug: string, dbPath?: string) {
       const sex = String(r.sex || (k > 1 && k % 2 === 1 ? 'F' : 'M'));
       peopleMap[slug] = {
         name: String(r.full_name || r.id),
-        years: fmtYears(extra, r.birth_year != null ? Number(r.birth_year) : null, r.death_year != null ? Number(r.death_year) : null, Boolean(r.is_living)),
+        years: personYears(r, cfg.locale, extra.years_text),
         birthPlace: r.birth_place_id ? placesById.get(String(r.birth_place_id))?.name || '' : '',
         href: `${ancPrefix}${slug}/`,
         rel: kekuleRelation(k, locale, sex),
@@ -293,9 +285,7 @@ export function getLineagePageData(lineSlug: string, dbPath?: string) {
       const dyRaw = r.death_year != null ? Number(r.death_year) : null;
       const dyKnown = living || dyRaw != null;
       const dy = living ? nowYear : dyRaw != null ? dyRaw : Math.min(nowYear, by + 62);
-      const extra = parseJson<Record<string, any>>(r.extra_json, {});
-      const yTxt = String(extra.years_text || '');
-      const byEst = /^(asi|≈)/.test(yTxt);
+      const byEst = r.birth_precision === 'range' || yearWord(r.birth_precision) !== '';
       const st = String(r.derived_status || 'mh');
       const src = st === 'doc' ? 'doc' : st === 'fam' ? 'fam' : 'mh';
       const bp = r.birth_place_id ? placesById.get(String(r.birth_place_id))?.name || '' : '';
@@ -321,6 +311,7 @@ export function getLineagePageData(lineSlug: string, dbPath?: string) {
         dy,
         dyKnown,
         byEst,
+        years: personYears(r, cfg.locale),
         living,
         src,
         hover: hover.slice(0, 6),
@@ -407,7 +398,7 @@ export function getLineagePageData(lineSlug: string, dbPath?: string) {
         slug,
         k,
         name: String(r.full_name),
-        years: fmtYears(extra, r.birth_year != null ? Number(r.birth_year) : null, r.death_year != null ? Number(r.death_year) : null, Boolean(r.is_living)),
+        years: personYears(r, cfg.locale, extra.years_text),
         facts: factsByPid.get(String(r.id)) ?? [],
         st,
         has_vital_register_doc: st === 'doc' && vitalDocSet.has(String(r.id)),
@@ -533,7 +524,7 @@ export function getBranchPageData(lineSlug: string, branchSlug: string, dbPath?:
       }
       const pRows = db
         .prepare(
-          'SELECT p.id, p.slug, p.full_name, p.extra_json, pc.is_direct_ancestor, pc.birth_year, pc.death_year, pc.is_living FROM persons p LEFT JOIN person_computed pc ON pc.person_id = p.id'
+          `SELECT p.id, p.slug, p.full_name, p.extra_json, pc.is_direct_ancestor, ${YEAR_COLUMNS}, pc.is_living FROM persons p LEFT JOIN person_computed pc ON pc.person_id = p.id`
         )
         .all() as Array<Record<string, any>>;
       const pMap = new Map<string, Record<string, any>>();
@@ -573,7 +564,7 @@ export function getBranchPageData(lineSlug: string, branchSlug: string, dbPath?:
             : [];
         return {
           name: String(r.full_name),
-          years: fmtYears(pex, r.birth_year != null ? Number(r.birth_year) : null, r.death_year != null ? Number(r.death_year) : null, Boolean(r.is_living)),
+          years: personYears(r, cfg.locale, pex.years_text),
           href,
           records: recs,
           spouses,

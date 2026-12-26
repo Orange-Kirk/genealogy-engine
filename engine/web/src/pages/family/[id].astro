@@ -3,6 +3,7 @@ import Base from '../../layouts/Base.astro';
 import { getProjectConfig } from '../../lib/db.ts';
 import { getFamilyPage, listStaticFamilyIds } from '../../lib/views.ts';
 import { personStatusBadge } from '../../lib/personLabels.ts';
+import { eventDateText } from '../../lib/yearText.ts';
 import { formatIsoDate, getDictionary, getRoutes } from '../../i18n/index.ts';
 
 export function getStaticPaths() {
@@ -19,13 +20,7 @@ if (!data) {
 
 const title = [data.father?.full_name, data.mother?.full_name].filter(Boolean).join(` ${t.common.and} `) || t.family.fallbackTitle;
 const statusFor = (p: any) => personStatusBadge({ derived_status: p.status, has_vital_register_doc: p.has_vital_register_doc, in_main_component: Boolean(p.in_main_component) }, t);
-const fmtYrs = (p: any) => {
-  if (!p) return '';
-  if (p.birth_year && p.death_year) return `${p.birth_year}–${p.death_year}`;
-  if (p.birth_year) return `* ${p.birth_year}`;
-  if (p.death_year) return `† ${p.death_year}`;
-  return '';
-};
+const fmtYrs = (p: any) => p.years;
 ---
 <Base title={title}>
   <div class="crumbs">
@@ -72,7 +67,7 @@ const fmtYrs = (p: any) => {
       <ul style="padding-left:1.2rem">
         {data.marriages.map((m: any) => (
           <li>
-            <b>{formatIsoDate(m.date_iso, t.locale, m.orig_date) || '—'}</b>
+            <b>{eventDateText(formatIsoDate(m.date_iso, t.locale, m.orig_date), m, t.locale) || '—'}</b>
             {m.place_name && <> · {m.place_name}</>}
             {m.detail && <span class="muted small"> – {m.detail}</span>}
           </li>
