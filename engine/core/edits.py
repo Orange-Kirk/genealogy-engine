@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import tempfile
 
-from .calendars import date_text_error, fold_ascii
+from .calendars import date_text_error, fold_ascii, read_precision
 from .consistency import recorded_error
 from .db import connect_db, default_db_path, is_post_sync_deferred, sync_db
 from .layout import media_heads
@@ -1663,7 +1663,10 @@ def merge_events(root, keep_id, drop_id, reason, dry_run=False, db_path=None, al
                 continue
             if field == "date":
                 if not _date_meaning(merged.get("date")) and _date_meaning(value):
-                    merged["date"] = value
+                    errors = validate_date_dict(value, f"event '{drop_id}'")
+                    if errors:
+                        raise ValueError("; ".join(e["message"] for e in errors))
+                    merged["date"] = _normalize_date_field(value)
                 continue
             if merged.get(field) in (None, "", [], {}):
                 if value not in (None, "", [], {}):
@@ -1768,7 +1771,7 @@ def _date_meaning(date):
         return date or None
     if not date.get("iso") and not date.get("year"):
         return None
-    return (date.get("iso"), date.get("year"), date.get("precision"), date.get("year_end"))
+    return (date.get("iso"), date.get("year"), read_precision(date.get("precision")), date.get("year_end"))
 
 
 def show_relationship(root, rel_id):

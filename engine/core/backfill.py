@@ -15,7 +15,7 @@ import re
 import sqlite3
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .calendars import baptism_date_from_birth_pair, fold_ascii
+from .calendars import PRECISIONS, baptism_date_from_birth_pair, fold_ascii, read_precision
 from .db import connect_db, default_db_path, sync_db
 from .reasoner import run_reasoner
 from .storage import CanonicalStore, read_json, workspace_lock, write_json_atomic
@@ -228,6 +228,8 @@ def _extract_event_for_record(
 
     if kind in ("baptism", "birth", "marriage", "death", "burial", "census") and year is None:
         return None, "missing_year"
+    if read_precision(date_obj.get("precision")) not in PRECISIONS:
+        return None, "unknown_precision"
 
     place_id, address_id = _match_place_and_address(rec, place_matchers, addr_index, volume_place)
     if kind in ("baptism", "marriage", "burial", "census") and not place_id:
@@ -420,7 +422,7 @@ def _extract_event_for_record(
             "year": year,
             "month": month,
             "day": day,
-            "precision": date_obj.get("precision") or ("exact" if iso and len(str(iso)) == 10 else ("year" if year else "unknown")),
+            "precision": read_precision(date_obj.get("precision")) if date_obj.get("precision") else ("exact" if iso and len(str(iso)) == 10 else ("year" if year else "unknown")),
             "orig_calendar": date_obj.get("orig_calendar") or "gregorian",
             "orig_text": date_obj.get("orig_text") or (str(iso) if iso else ""),
         },
