@@ -20,7 +20,7 @@ from .export_book import export_book
 from .organizations import SENSITIVE_ORG_CATEGORIES, sensitive_organization_policy
 from .publication_privacy import is_restricted, is_withheld, restricted_events
 
-REGISTER_VERSION = 7
+REGISTER_VERSION = 8
 GUARD_VERSION = 1
 KEEP_LINKS = 20  # earlier sets whose links still lead to the same volume of the current one
 
@@ -61,6 +61,51 @@ def _restricted_records(db, people):
             if pid in people and people[pid][1]}
 
 
+def _old_ids(db):
+    """{old id: the people it leads to}. A merge or a rename leaves the old id with the person who is kept."""
+    result = {}
+    for old, pid in db.execute("SELECT legacy_id, person_id FROM person_legacy_ids"):
+        result.setdefault(old, set()).add(pid)
+    return result
+
+
+def _current_id(pid, people, old_ids, unclear=()):
+    """The id that `pid` has today, or None when that is not certain: the person was removed, the way there is broken
+    or circular, or the id means more than one person. An id in `unclear` was a person and an old id at once when the
+    set was made, so its old-id entry says nothing about a merge."""
+    if pid in unclear:
+        return pid if pid in people else None
+    seen = set()
+    while pid not in seen:
+        seen.add(pid)
+        targets = old_ids.get(pid, set()) | ({pid} if pid in people else set())
+        if len(targets) != 1:
+            return None
+        if pid in people:
+            return pid
+        pid, = targets
+    return None
+
+
+def _restored(old, owners, people, old_ids, slugs):
+    """Whom to judge for an old id that a set stored for `owners`: nobody while it still belongs to them, otherwise the
+    one person who has it now, as id, old id or page name (a merge keeps that too). [None] when that is unclear."""
+    targets = old_ids.get(old, set())
+    if old not in people and targets and targets <= owners:
+        return []
+    if old in people or targets:
+        return [_current_id(old, people, old_ids)]
+    named = slugs.get(old, [])
+    return named if len(named) == 1 else [None]
+
+
+def _slugs(db):
+    result = {}
+    for pid, slug in db.execute("SELECT id, slug FROM persons WHERE slug IS NOT NULL"):
+        result.setdefault(slug, []).append(pid)
+    return result
+
+
 def _place_images(db):
     return {item.get("img") for (raw,) in db.execute("SELECT maps_json FROM places")
             for item in json.loads(raw or "[]") or []}
@@ -69,6 +114,11 @@ def _place_images(db):
 def build_guard(db, root, images):
     """What a set made from this database may show. `bookLibrary.ts` checks the same fields on each request."""
     people = _people(db)
+    old_ids = _old_ids(db)
+    known_as = {}
+    for old, targets in sorted(old_ids.items()):
+        for pid in targets if old not in people else ():
+            known_as.setdefault(pid, []).append(old)
     records = {rid for (rid,) in db.execute("SELECT id FROM records WHERE private=0")}
     listed = []
     for path in sorted(images):
@@ -77,6 +127,7 @@ def build_guard(db, root, images):
         listed.append({"path": Path(os.path.relpath(path, root)).as_posix(), "record": record,
                        "withheld": _withheld_on(db, record, people) if record else []})
     return {"version": GUARD_VERSION, "living_policy": _living_policy(db),
+            "old_ids": known_as, "unclear_ids": sorted(old for old in old_ids if old in people),
             "people": sorted(pid for pid, (withheld, _, _) in people.items() if not withheld),
             "living": sorted(pid for pid, (withheld, restricted, _) in people.items() if withheld and not restricted),
             "restricted_events": {pid: kinds for pid, (withheld, _, kinds) in people.items() if kinds and not withheld},
@@ -91,6 +142,9 @@ def _well_formed(guard):
     return (all(_strings(guard.get(key)) for key in ("people", "living", "records"))
             and isinstance(guard.get("restricted_events"), dict)
             and all(_strings(kinds) for kinds in guard["restricted_events"].values())
+            and ("old_ids" not in guard and "unclear_ids" not in guard
+                 or isinstance(guard.get("old_ids"), dict) and all(_strings(ids) for ids in guard["old_ids"].values())
+                 and _strings(guard.get("unclear_ids")))
             and isinstance(guard.get("images"), list)
             and all(isinstance(image, dict) and isinstance(image.get("path"), str) and _strings(image.get("withheld"))
                     and "record" in image and isinstance(image["record"], (str, type(None)))
@@ -139,15 +193,35 @@ def _broken_rule(db, root, guard):
     if not _living_policy_allows_guard(_living_policy(db), guard["living_policy"]):
         return "the living policy changed"
     people = _people(db)
+    # Sets from before `old_ids` follow no old id.
+    known_as = guard.get("old_ids", {})
+    old_ids = _old_ids(db) if "old_ids" in guard else {}
+    slugs = _slugs(db) if known_as else {}
+    unclear = set(guard.get("unclear_ids", []))
+    owners = {}
+    for pid, names in known_as.items():
+        for old in names:
+            owners.setdefault(old, set()).add(pid)
+
+    def restored(pid):
+        """Undoing a merge gives an old id back to someone the set shows only as `pid`."""
+        return [now for old in known_as.get(pid, []) for now in _restored(old, owners[old], people, old_ids, slugs)]
+
     for pid in guard["people"]:
-        withheld, _, kinds = people.get(pid, (True, True, []))
-        if withheld:
-            return "a person in it became living or private, or was removed"
-        if set(kinds) - set(guard["restricted_events"].get(pid, [])):
-            return "an event in it became private"
+        for now in (_current_id(pid, people, old_ids, unclear), *restored(pid)):
+            withheld, _, kinds = people.get(now, (True, True, []))
+            if withheld:
+                return "a person in it became living or private, or was removed"
+            if set(kinds) - set(guard["restricted_events"].get(pid, [])):
+                return "an event in it became private"
     # A restricted person's records and lineage are left out, a living person's are not.
-    if any(pid in people and people[pid][1] for pid in guard["living"]):
-        return "a living person became private"
+    for pid in guard["living"]:
+        gone = pid not in people and pid not in old_ids  # removed
+        for now in (*(() if gone else (_current_id(pid, people, old_ids, unclear),)), *restored(pid)):
+            if now is None or people[now][1]:
+                return "a living person became private"
+            if now != pid and people[now][2]:
+                return "an event in it became private"
     known = {rid: private for rid, private in db.execute("SELECT id, private FROM records")}
     restricted = _restricted_records(db, people)
     if any(known.get(rid) or rid in restricted for rid in guard["records"]):
@@ -160,7 +234,8 @@ def _broken_rule(db, root, guard):
         if record is None:
             if Path(image["path"]).stem not in places:
                 return "a map in it was removed"
-        elif record not in known or set(_withheld_on(db, record, people)) - set(image["withheld"]):
+        elif record not in known or (set(_withheld_on(db, record, people)) - set(image["withheld"])
+                                     - {_current_id(pid, people, old_ids, unclear) for pid in image["withheld"]}):
             return "a scan in it was removed or shows someone living or private"
     return None
 
