@@ -71,12 +71,12 @@ def init_workspace(
     adapters: Optional[List[str]] = None,
     overwrite: bool = False,
     build_db: bool = True,
-    merge_drivers: bool = True,
+    merge_drivers: bool = False,
 ) -> Dict[str, Any]:
     """Scaffold a clean canonical genealogy-engine content repository.
 
-    `merge_drivers=False` skips registering the Git merge drivers, which writes to the `.git/config` of any
-    repository that contains `target_dir`. Temporary workspaces (publishing proofs) pass False.
+    `merge_drivers` registers the Git merge drivers in the repository whose top is `target_dir`. Only `init` asks for it:
+    the setting is shared by all worktrees, so a temporary workspace must never write it.
     """
     loc = locale if locale in URL_POLICIES else "en"
     root = Path(target_dir).resolve()
@@ -215,7 +215,12 @@ def init_workspace(
             "documents/** filter=lfs diff=lfs merge=lfs -text\n",
             encoding="utf-8",
         )
-    merge_res = install_merge_drivers(str(root)) if merge_drivers else {"git_config": "skipped"}
+    merge_res = {"git_config": "skipped"}
+    if merge_drivers:
+        try:
+            merge_res = install_merge_drivers(str(root))
+        except RuntimeError as exc:
+            merge_res = {"git_config": f"skipped: {exc}"}
 
     agents_md = root / "AGENTS.md"
     if overwrite or not agents_md.exists():

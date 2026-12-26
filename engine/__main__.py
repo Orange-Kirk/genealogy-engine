@@ -37,6 +37,7 @@ from .core.reasoner import run_reasoner
 from .core.storage import CanonicalStore, read_json
 from .core.writer import ValidationError, append_search_log, apply_record_bundle, outside_date_findings, precision_findings
 from .core.history import OUTCOMES
+from .core.interpreter import git_launch_findings
 from .core import audit as audit_mod
 from .core import backlog as backlog_mod
 from .core import reports
@@ -72,6 +73,11 @@ class _RecordCommandParser(argparse.ArgumentParser):
                 and not args[0].startswith("-") and args[1] in ("--contrast", "--kontrast")):
             args = [args[1], args[0], *args[2:]]
         return super().parse_known_args(args, namespace)
+
+
+def _print_git_launch_findings(root: str) -> None:
+    for message in git_launch_findings(root):
+        print("Warning: " + message, file=sys.stderr)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1183,7 +1189,10 @@ def build_parser() -> argparse.ArgumentParser:
     # merge-driver (Git merge drivers for workspace data)
     p_md = sub.add_parser("merge-driver", help="Install or run the Git merge drivers for data/ JSON, JSONL and news.md")
     md_sub = p_md.add_subparsers(dest="md_cmd", required=True)
-    md_sub.add_parser("install", help="Add merge attributes to .gitattributes and register the drivers in .git/config")
+    p_md_inst = md_sub.add_parser("install", help="Add merge attributes to .gitattributes and register the drivers in "
+                                  ".git/config")
+    p_md_inst.add_argument("--subfolder", action="store_true",
+                           help="The workspace is meant to be a subfolder of its Git repository")
     for kind in ("json", "jsonl", "news"):
         p_md_run = md_sub.add_parser(kind, help=f"Run the {kind} driver (Git calls this with %%O %%A %%B %%P)")
         p_md_run.add_argument("base")
@@ -1195,6 +1204,8 @@ def build_parser() -> argparse.ArgumentParser:
     hook_sub = p_hook.add_subparsers(dest="hook_cmd", required=True)
     p_hook_inst = hook_sub.add_parser("install", help="Install the managed Git pre-commit hook into .git/hooks/pre-commit")
     p_hook_inst.add_argument("--force", action="store_true", help="Overwrite an existing unmanaged pre-commit hook")
+    p_hook_inst.add_argument("--subfolder", action="store_true",
+                             help="The workspace is meant to be a subfolder of its Git repository")
     hook_sub.add_parser("uninstall", help="Remove the managed Git pre-commit hook")
     p_hook_chk = hook_sub.add_parser("check", help="Run the pre-commit check on staged changes (or --all for the working tree)")
     p_hook_chk.add_argument("--all", dest="check_all", action="store_true", help="Check the whole working tree instead of staged changes")
@@ -1675,6 +1686,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "sync":
         res = sync_db(root, db_path=db_path, force=args.force)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_git_launch_findings(root)
         return 0
 
     if args.cmd == "check":
@@ -1706,7 +1718,9 @@ def _main(argv: Optional[List[str]] = None) -> int:
                                    "message": copy_message(eid, rels), "explanation_chain": []})
             res["hard_count"] += 1
         bad_sources = (source_findings(root) + outside_date_findings(CanonicalStore(root))
-                       + precision_findings(CanonicalStore(root)))
+                       + precision_findings(CanonicalStore(root))
+                       + [{"severity": "soft", "rule_id": "git_python_missing", "entity_ids": [], "message": message,
+                           "explanation_chain": []} for message in git_launch_findings(root)])
         res["soft"][:0] = bad_sources
         res["soft_count"] += len(bad_sources)
         if fixed is not None:
@@ -2884,6 +2898,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
             root_sex=args.root_sex,
             root_birth_year=args.root_birth_year,
             overwrite=args.overwrite,
+            merge_drivers=True,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
@@ -2914,22 +2929,23 @@ def _main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "merge-driver":
-        from .core.merge_driver import install_merge_drivers, run_driver
+        from .core.merge_driver import DRIVER_CONFLICT, install_merge_drivers, run_driver
         if args.md_cmd == "install":
             try:
-                res = install_merge_drivers(root)
+                res = install_merge_drivers(root, subfolder=args.subfolder)
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
                 return 2
             print(json.dumps(res, ensure_ascii=False, indent=2))
+            _print_git_launch_findings(root)
             return 0
-        return run_driver(args.md_cmd, args.base, args.ours, args.theirs, args.path)
+        return DRIVER_CONFLICT if run_driver(args.md_cmd, args.base, args.ours, args.theirs, args.path) else 0
 
     if args.cmd == "hook":
         from .core.hooks import check_staged, check_working_tree, format_hook_result, install_hook, uninstall_hook
         try:
             if args.hook_cmd == "install":
-                res = install_hook(root, force=args.force)
+                res = install_hook(root, force=args.force, subfolder=args.subfolder)
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0
             if args.hook_cmd == "uninstall":

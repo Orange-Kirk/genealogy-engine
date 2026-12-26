@@ -327,7 +327,7 @@ def test_init_scaffolds_merge_attributes(tmp_path: Path):
     ws = tmp_path / "fam"
     ws.mkdir()
     subprocess.run(["git", "-C", str(ws), "init", "-q"], check=True)
-    res = init_workspace(str(ws), project_id="fam", name="Fam", build_db=False)
+    res = init_workspace(str(ws), project_id="fam", name="Fam", build_db=False, merge_drivers=True)
     attrs = (ws / ".gitattributes").read_text(encoding="utf-8")
     assert "merge=genealogy-jsonl" in attrs and "merge=lfs" in attrs
     assert res["merge_drivers"]["git_config"] == "registered"
@@ -363,12 +363,12 @@ def test_news_extra_copy_of_an_entry_is_kept():
 
 @needs_git
 def test_driver_command_survives_shell_characters_in_paths(tmp_path: Path, monkeypatch):
-    from engine.core import merge_driver
+    from engine.core import interpreter, merge_driver
     weird = tmp_path / "py $HOME `x` 'q'"
     weird.mkdir()
     py = weird / "python"
     py.symlink_to(sys.executable)
-    monkeypatch.setattr(merge_driver.sys, "executable", str(py))
+    monkeypatch.setattr(interpreter, "lasting_python", lambda: str(py))
     repo = make_repo(tmp_path)
     cmd = merge_driver.driver_command("json", str(repo))
     for name, obj in (("o", {"x": 1}), ("a", {"x": 1, "y": 2}), ("b", {"x": 1, "z": 3})):
