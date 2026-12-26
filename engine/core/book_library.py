@@ -2,17 +2,28 @@
 
 A set stays online after the workspace changes, until the next one is ready. Its catalog therefore carries a guard:
 what the set may show. The site hides the set as soon as the current database no longer allows something in it.
+
+A build prints only the books that changed. Every book is worked out again from the current data, up to its finished
+HTML. When the set online has a book with the same HTML and pictures, printed by the same engine and renderer, its PDF
+is taken over. No book is taken over when anything about what may be shown has changed since: see `_same_permissions`.
 """
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, contextmanager
+from functools import cached_property, lru_cache
+import gc
 from hashlib import sha256
+import html
+from importlib import metadata
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
+from urllib.parse import unquote
 import uuid
 
 from .db import connect_db
@@ -22,6 +33,7 @@ from .publication_privacy import is_restricted, is_withheld, restricted_events
 
 REGISTER_VERSION = 8
 GUARD_VERSION = 1
+PICTURES = ".book_thumbs"  # the scaled pictures of one build
 KEEP_LINKS = 20  # earlier sets whose links still lead to the same volume of the current one
 
 
@@ -239,15 +251,171 @@ def _broken_rule(db, root, guard):
     return None
 
 
-def _render(job):
-    root, snapshot, dest, target, edition = job
-    with closing(connect_db(str(snapshot), read_only=True)) as db:
-        result = export_book(db, root, str(dest), scope="family" if target is None else "lineage",
-                             target=target, edition=edition, basemap=True,
-                             thumb_dir=str(dest.parent / ".book_thumbs" / dest.stem))
-    dest.with_suffix(".html").unlink()
-    images = []
+# --- taking over printed books -------------------------------------------------------------------
+
+def _permissions(db, salt):
+    """Everything that decides what a book may show, for each person and record. The guard leaves restricted people
+    out on purpose, so this names nobody: each entry is a salted checksum of an ID with its marks."""
+    def mark(*entry):
+        return sha256(json.dumps([salt, *entry], sort_keys=True).encode()).hexdigest()
+
+    def state(privacy, extra, living):
+        person = {"privacy": privacy, "extra_json": extra, "is_living": 1 if living is None else living}
+        return [privacy, living, is_withheld(person), is_restricted(person), sorted(restricted_events(person))]
+
+    restricted = _restricted_records(db, _people(db))
+    people = db.execute("SELECT p.id, p.privacy, p.extra_json, c.is_living FROM persons p "
+                        "LEFT JOIN person_computed c ON c.person_id = p.id")
+    return {"salt": salt, "living_policy": mark(_living_policy(db)),
+            "people": sorted(mark(pid, state(*marks)) for pid, *marks in people),
+            "old_ids": sorted(mark(*row) for row in db.execute("SELECT legacy_id, person_id FROM person_legacy_ids")),
+            "records": sorted(mark(rid, private, rid in restricted)
+                              for rid, private in db.execute("SELECT id, private FROM records"))}
+
+
+def _same_permissions(old, db):
+    """Whether every person, merged ID and record that the set online knew is still there with the same marks, and the
+    living policy is the same. New people and records don't matter: they can only change a book through its HTML."""
+    if not isinstance(old, dict) or not isinstance(old.get("salt"), str) or not old.get("people"):
+        return False
+    new = _permissions(db, old["salt"])
+    return (old.get("living_policy") == new["living_policy"]
+            and all(_strings(old.get(key)) and set(old[key]) <= set(new[key])
+                    for key in ("people", "old_ids", "records")))
+
+
+def _engine_code():
+    """The engine's own files: any other version of the engine prints every book again."""
+    core, digest = Path(__file__).resolve().parent, sha256()
+    for path in sorted(core.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            digest.update(repr((path.relative_to(core).as_posix(), sha256(path.read_bytes()).hexdigest())).encode())
+    return digest.hexdigest()
+
+
+def _renderer():
+    """The Python packages, text libraries and fonts that make a PDF. None when they can't be told."""
+    if not sys.platform.startswith("linux") or not shutil.which("fc-list"):
+        return None
+    try:
+        import weasyprint  # noqa: F401  # loads the text libraries that are listed below
+    except ImportError:
+        return None
+    digest = sha256(sys.version.encode())
+    digest.update(repr(sorted((d.metadata["Name"] or "", d.version) for d in metadata.distributions())).encode())
+    libraries = {line.split(maxsplit=5)[5].strip() for line in Path("/proc/self/maps").read_text().splitlines()
+                 if re.search(r"/lib(pango|harfbuzz|fontconfig|freetype|fribidi|glib|gobject)[^/]*$", line)}
+    fonts = subprocess.run(["fc-list", "--format", "%{file}\\n"], capture_output=True, text=True, check=True).stdout
+    if not libraries or not fonts.strip():
+        return None
+    settings = [str(path) for folder in ("/etc/fonts", Path.home() / ".config/fontconfig")
+                for path in Path(folder).rglob("*") if path.is_file()]
+    for name in sorted({*libraries, *fonts.splitlines(), *settings} - {""}):
+        state = os.stat(name)
+        digest.update(repr((name, state.st_size, state.st_mtime_ns, state.st_ino)).encode())
+    return digest.hexdigest()
+
+
+def _maker():
+    try:
+        renderer = _renderer()
+    except (OSError, subprocess.CalledProcessError):  # a font or library that is just being replaced, for example
+        return None
+    return renderer and sha256(f"{_engine_code()}{renderer}{REGISTER_VERSION}".encode()).hexdigest()
+
+
+@lru_cache(maxsize=4096)
+def _content(path, *_state):
+    return sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _book_key(markup, maker):
+    """Identifies a printed book, or None. The paths of its pictures give way to what is in them."""
+    def picture(match):
+        path = html.unescape(match[1])
+        path = path if os.path.isfile(path) else unquote(path)
+        state = os.stat(path)
+        return "sha256:" + _content(path, state.st_mtime_ns, state.st_size, state.st_ino)
+    try:
+        content = re.sub(r'(?<=")file://([^"]+)', picture, markup)
+    except OSError:
+        return None
+    # A picture that is named in another way would go unnoticed when it changes.
+    return None if "file://" in content else sha256((maker + content).encode()).hexdigest()
+
+
+def _reusable(output, old, maker, db):
+    """{key: (PDF, its volume, its checksum)} of the set online, or {} when none of its books may be taken over."""
+    if not _generation(old.get("id")) or not maker:
+        return {}
+    folder = output / old["id"]
+    try:
+        kept = json.loads((folder / "reuse.json").read_text(encoding="utf-8"))
+        if kept["maker"] != maker or not _same_permissions(kept["permissions"], db):
+            return {}
+        return {book["key"]: (str(folder / volume["file"]), volume, book["sha256"])
+                for book, volume in zip(kept["books"], old["volumes"], strict=True)
+                if book["key"] and _strings(volume["images"]) and all("-" in name for name in volume["images"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _link(source, target):
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
+
+
+class _Press:
+    """Stands in for the `BookLayout` of an export: it prints a book, or takes it over from the set online."""
+
+    def __init__(self, reusable, maker):
+        self.reusable, self.maker = reusable, maker
+        self.key = self.taken = None
+
+    @cached_property
+    def layout(self):
+        return _layout()
+
+    def measure(self, markup):
+        return self.layout.measure(markup)
+
+    def write(self, html_path, pdf_path):
+        self.taken = None
+        self.key = self.maker and _book_key(Path(html_path).read_text(encoding="utf-8"), self.maker)
+        pdf, volume, checksum = self.reusable.get(self.key) or (None, None, None)
+        if pdf:
+            try:
+                if sha256(Path(pdf).read_bytes()).hexdigest() == checksum:
+                    _link(pdf, pdf_path)
+                    for name in volume["images"]:
+                        _link(Path(pdf).with_name(name), self._image(pdf_path, name))
+                    self.taken = volume
+                    return
+            except OSError:
+                pass
+            for left in Path(pdf_path).parent.glob(f"{Path(pdf_path).stem}[.-]*"):
+                if left.suffix in (".pdf", ".jpg"):
+                    left.unlink()
+        self.layout.write(html_path, pdf_path)
+
+    @staticmethod
+    def _image(pdf_path, name):
+        """The volume may have another number in the new set."""
+        return Path(pdf_path).with_name(f"{Path(pdf_path).stem}-{name.rsplit('-', 1)[1]}")
+
+
+# --- printing ------------------------------------------------------------------------------------
+
+def _layout():
+    from .book_layout import BookLayout
+    return BookLayout()
+
+
+def _previews(dest):
     import pymupdf
+    images = []
     with pymupdf.open(dest) as doc:
         count = len(doc)
         for page in (1, 2, 4, 7):
@@ -255,9 +423,56 @@ def _render(job):
                 image = dest.with_name(f"{dest.stem}-{page}.jpg")
                 doc[page - 1].get_pixmap().save(image, jpg_quality=85)
                 images.append(image.name)
-    return dict(slug=target, edition=edition, file=dest.name, images=images,
-                pages=count, size=dest.stat().st_size, years=result["years"], direct=result["direct"],
-                sources=result["images"], proof_checks=result.get("proof_checks"))
+    return count, images
+
+
+def _render(job, press=None):
+    root, snapshot, dest, target, edition = job
+    with closing(connect_db(str(snapshot), read_only=True)) as db:
+        result = export_book(db, root, str(dest), scope="family" if target is None else "lineage",
+                             target=target, edition=edition, basemap=True, layout=press,
+                             thumb_dir=str(dest.parent / PICTURES))
+    markup = dest.with_suffix(".html")
+    maps = sorted(set(re.findall(r"topo-[0-9a-f]+\.jpg", markup.read_text(encoding="utf-8"))))
+    markup.unlink()
+    if press and press.taken:
+        pages, checks = press.taken["pages"], press.taken["proof_checks"]
+        images = [press._image(dest, name).name for name in press.taken["images"]]
+    else:
+        (pages, images), checks = _previews(dest), result.get("proof_checks")
+    volume = dict(slug=target, edition=edition, file=dest.name, images=images, pages=pages,
+                  size=dest.stat().st_size, years=result["years"], direct=result["direct"], proof_checks=checks)
+    return {**volume, "sources": result["images"], "maps": maps,
+            "print": {"key": press and press.key, "sha256": sha256(dest.read_bytes()).hexdigest()}}
+
+
+def _render_group(work):
+    """The editions of one book share most pages, so one worker prints them one after the other."""
+    jobs, reusable, maker = work
+    collects = gc.isenabled()
+    gc.disable()  # a book is millions of small objects that all stay until it is written; looking through them costs a fifth
+    try:
+        press = _Press(reusable, maker)
+        return [_render(job, press) for job in jobs]
+    finally:
+        press = None
+        if collects:
+            gc.enable()
+        gc.collect()
+
+
+def _keep_maps(pictures, maps, used):
+    """Public maps are downloaded once. Those that no book of the new set uses go."""
+    maps.mkdir(mode=0o700, exist_ok=True)
+    for path in maps.iterdir():
+        if path.name not in used:
+            path.unlink()
+    for name in used:
+        fresh, kept = pictures / name, maps / name
+        if fresh.exists() and not (kept.exists() and fresh.samefile(kept)):
+            new = maps / f"{name}.new"
+            _link(fresh, new)
+            os.replace(new, kept)
 
 
 def _read_catalog(output):
@@ -321,15 +536,33 @@ def publish(root, db_path, jobs=2, force=False):
         generation = uuid.uuid4().hex
         files = stage / generation
         files.mkdir()
-        tasks = [(root, snapshot, files / f"{i}.pdf", slug, edition)
-                 for i, (slug, edition) in enumerate((s, e) for s in targets for e in editions)]
+        pictures, maps = files / PICTURES, output / "maps"
+        pictures.mkdir()
+        if not force and maps.is_dir():
+            for path in maps.glob("topo-*.jpg"):
+                _link(path, pictures / path.name)
+        with closing(connect_db(str(snapshot), read_only=True)) as db:
+            permissions = _permissions(db, uuid.uuid4().hex)
+            maker = _maker()
+            reusable = {} if force else _reusable(output, old, maker, db)
+        tasks = [[(root, snapshot, files / f"{i * len(editions) + j}.pdf", slug, edition)
+                  for j, edition in enumerate(editions)] for i, slug in enumerate(targets)]
+        # The family book, by far the longest, comes first, so that it doesn't run on alone at the end.
+        work = [(group, reusable, maker) for group in tasks]
         if jobs == 1:
-            volumes = list(map(_render, tasks))
+            groups = list(map(_render_group, work))
         else:
             with ProcessPoolExecutor(max_workers=jobs) as pool:
-                volumes = list(pool.map(_render, tasks))
-        shutil.rmtree(files / ".book_thumbs", ignore_errors=True)
+                groups = list(pool.map(_render_group, work))
+        volumes = [volume for group in groups for volume in group]
+        _keep_maps(pictures, maps, {name for volume in volumes for name in volume.pop("maps", ())})
+        shutil.rmtree(pictures, ignore_errors=True)
         images = {path for volume in volumes for path in volume.pop("sources")}
+        memory = files / "reuse.json"
+        memory.touch(mode=0o600)
+        memory.write_text(json.dumps({
+            "maker": maker, "permissions": permissions, "books": [volume.pop("print", {"key": None}) for volume in volumes],
+        }), encoding="utf-8", newline="\n")
         with closing(connect_db(str(snapshot), read_only=True)) as db:
             guard = build_guard(db, root, images)
         _switch(root, db_path, stage, {"id": generation, "revision": version, "register_version": REGISTER_VERSION,

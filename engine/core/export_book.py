@@ -25,7 +25,7 @@ from .book_reader import reader_pages
 from .book_proof import proof_checks
 from .book_reading import FAN_CSS, INDEX_CSS, READING_CSS, fan_cover, person_index, prose, reading_pages
 from .book_trees import TREE_CSS, render_trees
-from .book_register import REGISTER_CSS, generation_label, render_register
+from .book_register import MEASURE, REGISTER_CSS, generation_label, render_register
 from .book_geography import label_positions, project, static_map
 from .book_model import (
     ArchivalPlate,
@@ -73,14 +73,19 @@ def _prepare_image_uri(src_path: Optional[str], thumb_dir: Optional[str], max_di
     digest = hashlib.sha1(f"{src_path}:{max_dim}:{quality}".encode("utf-8")).hexdigest()[:12]
     dst = os.path.join(thumb_dir, f"{digest}.jpg")
     if not os.path.isfile(dst):
+        # Other processes may be making the same picture: it appears only when it is complete.
+        new = f"{dst}.{os.getpid()}.jpg"
         res = subprocess.run(
-            ["magick", src_path, "-strip", "-resize", max_dim, "-quality", str(quality), dst],
+            ["magick", src_path, "-strip", "-resize", max_dim, "-quality", str(quality), new],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
-        if res.returncode != 0 or not os.path.isfile(dst):
+        if res.returncode != 0 or not os.path.isfile(new):
+            if os.path.isfile(new):
+                os.unlink(new)
             return _file_uri(src_path)
+        os.replace(new, dst)
     return _file_uri(dst)
 
 
@@ -1599,8 +1604,11 @@ def export_book(
     cover: str = "include",
     rendition: str = "proof",
     photos: Optional[Sequence[Dict[str, Any]]] = None,
+    layout: Any = None,
 ) -> Dict[str, Any]:
     """Build the BookModel, write HTML, and render PDF when out_path ends with .pdf.
+
+    `layout` is a `book_layout.BookLayout` shared by several books of one build.
 
     `rendition="shared"` builds the file for other readers and writes nothing when clearance fails.
     """
@@ -1622,11 +1630,13 @@ def export_book(
 
     used_images: Set[str] = set()
     token = _USED_IMAGES.set(used_images)
+    measure = MEASURE.set(getattr(layout, "measure", None))
     try:
         html_doc = build_book_html(model, theme_name=theme, profile=profile, duplex=duplex, thumb_dir=thumb_dir,
                                    basemap=basemap, measure_register=wants_pdf, cover=cover, photos=photos)
     finally:
         _USED_IMAGES.reset(token)
+        MEASURE.reset(measure)
     if model.rendition == "shared":
         t = strings_for(model.locale)
         labels = [t["restricted_person"], t["living_person"], t["restricted_note"],
@@ -1641,7 +1651,7 @@ def export_book(
 
     pdf_abs: Optional[str] = None
     if wants_pdf:
-        render_pdf_from_html(html_abs, out_abs)
+        (layout.write if layout is not None else render_pdf_from_html)(html_abs, out_abs)
         pdf_abs = out_abs
 
     return {
@@ -1659,7 +1669,8 @@ def export_book(
         "images": sorted(used_images),
         "html_path": html_abs,
         "pdf_path": pdf_abs,
-        "proof_checks": proof_checks(html_abs, pdf_abs),
+        # A PDF that was taken over was checked when it was printed.
+        "proof_checks": None if getattr(layout, "taken", None) else proof_checks(html_abs, pdf_abs),
         "privacy_warnings": model.privacy_warnings,
         "restricted": model.restricted_count,
         "privacy": {
