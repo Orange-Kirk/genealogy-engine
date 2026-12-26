@@ -685,6 +685,7 @@ def validate_record_bundle(
     bundle: Dict[str, Any],
     db_path: Optional[str] = None,
     allow_homonym: bool = False,
+    relocate_events: bool = False,
 ) -> Dict[str, Any]:
     """Validate an atomic record bundle against schema, references, completeness, and ontology."""
     proj = store.load_project()
@@ -715,6 +716,8 @@ def validate_record_bundle(
         raise ValidationError(errors)
     bundle, misplaced = _move_outside_dates(bundle)
     errors.extend(misplaced)
+    bundle, _, _, stay, contradictions = _add_to_stored(store, bundle, relocate_events)
+    errors.extend(contradictions)
     rec = bundle["record"]
     if "transcription" in rec:
         raw_tr = rec.get("transcription")
@@ -737,7 +740,14 @@ def validate_record_bundle(
     if isinstance(exceptions_list, dict):
         exceptions_list = list(exceptions_list.values())
     exc_index = {_exception_key(ex): ex["id"] for ex in exceptions_list}
+    earlier: List[Dict[str, Any]] = []
     for ex in bundle.get("exceptions") or []:
+        known = next((e for e in [*exceptions_list, *earlier] if e["id"] == ex.get("id")), None)
+        earlier += [ex] if ex.get("id") else []
+        if known and _exception_key(known) != _exception_key(ex):
+            errors.append({"severity": "hard", "code": "exception_id_taken",
+                           "message": f"Exception {ex['id']} is stored for another finding ({known['rule_id']}: "
+                                      f"{', '.join(known.get('entity_ids') or [])}). Give the new one its own ID."})
         exc_index[_exception_key(ex)] = ex.get("id", "bundle_exc")
 
     stored: Dict[str, Any] = {}
@@ -955,7 +965,10 @@ def validate_record_bundle(
             cnt = roles_present.get(role, 0)
             if cnt > bounds[1]:
                 errors.append({"severity": "hard", "code": "role_cardinality",
-                               "message": f"Event '{eid}' ({ekind}) has {cnt} '{role}' participants (max {bounds[1]})"})
+                               "message": f"Event '{eid}' ({ekind}) has {cnt} '{role}' participants (max {bounds[1]})"
+                                          + "".join(f". {p['person_id']} is stored and {', '.join(p['records'])} also proves "
+                                                    f"this event. If the person was misread, first use {_removal_hint(p)}"
+                                                    for p in stay if (p["event_id"], p["role"]) == (eid, role))})
 
         pl_id = ev.get("place_id")
         addr_id = ev.get("address_id")
@@ -1107,7 +1120,7 @@ def validate_record_bundle(
                     for src in ev_srcs:
                         con.execute(
                             "INSERT INTO event_evidence(event_id, record_id, confidence, source_file) VALUES (?,?,?,?)",
-                            (ev["id"], src.get("record_id") or rec_id, src.get("confidence", "doc"), "__bundle__"),
+                            (ev["id"], src.get("record_id", rec_id), src.get("confidence", "doc"), "__bundle__"),
                         )
                 for rel in bundle.get("relationships") or []:
                     con.execute(
@@ -1117,10 +1130,11 @@ def validate_record_bundle(
                         (rel["id"], rel["kind"], rel["from_person_id"], rel["to_person_id"],
                          rel["role"], rel.get("status", "accepted"), "__bundle__"),
                     )
-                    for src in (rel.get("evidence") or [{"record_id": rec_id, "confidence": "doc"}]):
+                    con.execute("DELETE FROM relationship_evidence WHERE relationship_id=?", (rel["id"],))
+                    for src in rel["evidence"]:   # complete since _add_to_stored
                         con.execute(
                             "INSERT INTO relationship_evidence(relationship_id, record_id, confidence, source_file) VALUES (?,?,?,?)",
-                            (rel["id"], src.get("record_id") or rec_id, src.get("confidence", "doc"), "__bundle__"),
+                            (rel["id"], src.get("record_id"), src.get("confidence", "doc"), "__bundle__"),
                         )
                 from .db import _recompute_derived
                 _recompute_derived(con, ont)
@@ -1153,6 +1167,252 @@ def _retains_claims(previous, incoming):
         if not any(claim.items() <= replacement.items() for replacement in incoming):
             return False
     return True
+
+
+_EMPTY = (None, "", [], {})
+_UNLINKED = "evidence without a record"
+
+
+def _merge_evidence(stored: Any, new: Any, rec_id: str) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    """Stored evidence with the bundle's entries added, and the records added and replaced. An entry replaces the one of
+    the same record, but what it leaves out stays. An entry that names no record means the bundle's record. One with
+    `record_id: null` is evidence without a record."""
+    out = [dict(entry) for entry in stored or [] if isinstance(entry, dict)]
+    added, replaced = [], []
+    cited = any(entry.get("record_id") == rec_id for entry in out)
+    for entry in new or ([] if cited else [{"record_id": rec_id, "confidence": "doc", "note": ""}]):
+        if "record_id" in entry and entry["record_id"] is None:
+            if entry not in out:
+                out.append(dict(entry))
+                added.append(_UNLINKED)
+            continue
+        entry = dict(entry, record_id=entry.get("record_id") or rec_id)
+        old = next((e for e in out if e.get("record_id") == entry["record_id"]), None)
+        if old is None:
+            out.append(entry)
+            added.append(entry["record_id"])
+            continue
+        update = {key: value for key, value in entry.items() if value not in _EMPTY and old.get(key) != value}
+        if update:
+            old.update(update)
+            replaced.append(entry["record_id"])
+    return out, added, replaced
+
+
+def _merge_relationship(stored: Dict[str, Any], rel: Dict[str, Any], rec_id: str
+                        ) -> Tuple[Dict[str, Any], Dict[str, Any], List[Tuple[str, str]]]:
+    """A stored relationship with what the bundle adds, a report, and the fields in which the two contradict each other.
+
+    The bundle can't change what the relationship says: who, which kind, role and status. A differing proof or another
+    field stays as stored and is reported. Notes are joined.
+    """
+    merged, clashes = dict(stored), []
+    ends = ("from_person_id", "to_person_id")
+    same_pair = stored.get("kind") != "parent_child" and {stored.get(k) for k in ends} == {rel.get(k) for k in ends}
+    report: Dict[str, Any] = {"id": stored.get("id") or rel.get("id"), "action": "unchanged"}
+    filled, kept = [], []
+    for key, value in rel.items():
+        old = stored.get(key) if key != "status" else stored.get("status") or "accepted"
+        if key in ("id", "evidence") or value in _EMPTY or value == old or (key in ends and same_pair):
+            continue
+        if old in _EMPTY:
+            merged[key] = value
+            filled.append(key)
+        elif key in ("kind", "role", "status", *ends):
+            clashes.append((key, "relationship retarget" if key in ends else "relationship update"))
+        elif key == "notes" and isinstance(old, str) and isinstance(value, str):
+            if value.strip() not in old:
+                merged[key] = f"{old}\n\n{value}"
+                filled.append(key)
+        else:
+            kept.append(key)
+    merged["evidence"], added, replaced = _merge_evidence(stored.get("evidence"), rel.get("evidence"), rec_id)
+    if merged != stored:
+        report["action"] = "updated"
+    if (stored.get("status") or "accepted") != "accepted":
+        report["status"] = stored["status"]
+    report.update({key: value for key, value in (("evidence_added", added), ("evidence_replaced", replaced),
+                                                 ("filled", filled), ("kept", kept)) if value})
+    return merged, report, clashes
+
+
+def _merge_event(stored: List[Dict[str, Any]], raw: Dict[str, Any], rec_id: str
+                 ) -> Tuple[Dict[str, Any], List[str], List[Dict[str, Any]]]:
+    """The bundle's event with what it leaves out of the stored one, what was kept, and the participants kept.
+
+    `stored` holds every copy, the one that counts last. A field the bundle omits stays, null clears it. A participant's
+    omitted details stay as well. While another source proves the event, no bundle takes a participant away. The only
+    record of an event can, because it lists them all again.
+    """
+    old, ev, kept, stay = stored[-1], dict(raw), [], []
+    # Some fields only describe another one. They go when the bundle changes that one.
+    changed = {key for key in ("date", "organization_id", "place_id") if key in ev and ev[key] not in ("", old.get(key))}
+    stale = {key for of, keys in (("date", OUTSIDE_DATE_KEYS), ("organization_id", ("organization_role",)),
+                                  ("place_id", ("address_id", "address_unresolved"))) if of in changed for key in keys}
+    for key, value in old.items():
+        if key in ("id", "participants", "evidence") or value in _EMPTY or key in stale or (key in ev and ev[key] != ""):
+            continue
+        if key in ("address_id", "address_unresolved") and any(
+                ev.get(k) not in _EMPTY for k in ("address_id", "address_unresolved")):
+            continue
+        ev[key] = value
+        if (key, value) not in (("status", "accepted"), ("date", _EMPTY_DATE), ("date", _normalize_date_field(None))):
+            kept.append(key)
+    others = _other_sources(stored, rec_id)
+    parts = [dict(p) if isinstance(p, dict) else p for p in ev.get("participants") or []]
+    for was in old.get("participants") or []:
+        if not isinstance(was, dict):
+            continue
+        now = next((p for p in parts if isinstance(p, dict) and p.get("person_id") == was.get("person_id")
+                    and p.get("role") == was.get("role")), None)
+        if now is not None:
+            for key, value in was.items():
+                if value not in _EMPTY and (key not in now or now[key] == ""):
+                    now[key] = value
+                    kept.append(f"{key} of {was.get('person_id')}")
+        elif others:
+            parts.append(dict(was))
+            kept.append(f"participant {was.get('person_id')}")
+            stay.append({"event_id": old.get("id") or ev.get("id"), "person_id": was.get("person_id"), "role": was.get("role"),
+                         "records": others, "alone": len(old["participants"]) == 1})
+    if "participants" in ev or parts:
+        ev["participants"] = parts
+    for p in stay:
+        p["joined"] = len(parts) > 1
+    given = {(e.get("record_id") or rec_id) if e.get("record_id", rec_id) is not None else _UNLINKED for e in ev.get("evidence") or [{}] if isinstance(e, dict)}
+    ev["evidence"], _, _ = _merge_evidence(_stored_proofs(stored), ev.get("evidence"), rec_id)
+    kept += [r if r == _UNLINKED else f"evidence {r}" for r in others if r not in given]
+    return ev, kept, stay
+
+
+def _stored_proofs(stored: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The evidence of all copies of an event. The last copy counts, for its entries and for their order."""
+    proofs: Dict[Any, Dict[str, Any]] = {}
+    for copy_ in reversed(stored):
+        for e in copy_.get("evidence") or []:
+            if isinstance(e, dict):
+                proofs.setdefault(e.get("record_id") or json.dumps(e, sort_keys=True), e)
+    return list(proofs.values())
+
+
+def _other_sources(stored: List[Dict[str, Any]], rec_id: str) -> List[str]:
+    """What proves a stored event besides this record. Evidence without a record counts too."""
+    return sorted({e.get("record_id") or _UNLINKED for e in _stored_proofs(stored)} - {rec_id})
+
+
+def _removal_hint(p: Dict[str, Any]) -> str:
+    """How to take a kept participant out of its event. The last participant of an event can't be removed."""
+    if p["alone"]:
+        return (f"`person set-role {p['event_id']} {p['person_id']} <other role>`, apply the bundle again, then "
+                f"`person remove-participant {p['event_id']} {p['person_id']} --reason \"...\"`")
+    return f"`person remove-participant {p['event_id']} {p['person_id']} --role {p['role']} --reason \"...\"`"
+
+
+def _stored_events(store: CanonicalStore, ids: Set[str], volumes: Dict[str, str]
+                   ) -> Dict[str, List[Tuple[str, Dict[str, Any]]]]:
+    """Every stored copy of these events, with its file. The one in the file its evidence picks comes last."""
+    found: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+    for rel, path, kind in store.iter_canonical_files() if ids else []:
+        if kind == "events":
+            for eid, event in (read_json(path, {}) or {}).items():
+                if eid in ids:
+                    found.setdefault(eid, []).append((rel, event))
+    cited = {e.get("record_id") for copies in found.values() for _, ev in copies for e in _stored_proofs([ev])}
+    volumes.update({rid: vol for rid, vol in _record_volumes(store, cited - set(volumes)).items()})
+
+    def order(copy_: Tuple[str, Dict[str, Any]]) -> Tuple[bool, bool, str]:
+        rel, event = copy_
+        home = os.path.relpath(store.event_shard_path(event, volumes), store.root).replace("\\", "/")
+        return not rel.startswith("data/events/unlinked/"), rel == home, rel
+
+    return {eid: sorted(copies, key=order) for eid, copies in found.items()}
+
+
+def _record_volumes(store: CanonicalStore, ids: Set[Any]) -> Dict[str, str]:
+    """The volumes of stored records."""
+    wanted, out = {rid for rid in ids if rid}, {}
+    for _, path, kind in store.iter_canonical_files() if wanted else []:
+        if kind == "records":
+            records = read_json(path, {}) or {}
+            for rid in wanted & records.keys():
+                if isinstance(records[rid], dict) and records[rid].get("volume_id"):
+                    out[rid] = records[rid]["volume_id"]
+            wanted -= records.keys()
+            if not wanted:
+                break
+    return out
+
+
+def _add_to_stored(store: CanonicalStore, bundle: Dict[str, Any], relocate: bool
+                   ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, List[str]], List[Dict[str, Any]],
+                              List[Dict[str, Any]]]:
+    """The bundle as it will be written next to what is stored: (bundle, relationship reports, what events keep,
+    participants kept, errors).
+
+    A bundle describes one record. It adds to relationships and events that other records have proved, and never takes
+    their proofs away. Relocation has its own rules for events.
+    """
+    rec_id = bundle["record"]["id"]
+    out, errors = dict(bundle), []
+    reports: Dict[str, Dict[str, Any]] = {}
+    rels: Dict[str, Dict[str, Any]] = {}
+    volumes = {rec_id: bundle["record"]["volume_id"]} if bundle["record"].get("volume_id") else {}
+    loose = []
+    for raw in bundle.get("relationships") or []:
+        rid = raw.get("id") if isinstance(raw, dict) else None
+        if not isinstance(rid, str) or not rid:
+            loose.append(raw)
+            continue
+        stored = rels.get(rid) or (read_json(store.relationship_shard_path(rid), {}) or {}).get(rid)
+        if stored is None:
+            rel = dict(raw)
+            rel["evidence"], added, _ = _merge_evidence([], rel.get("evidence"), rec_id)
+            rel.setdefault("status", "accepted")
+            rels[rid], reports[rid] = rel, {"id": rid, "action": "created", "evidence_added": added}
+            continue
+        rels[rid], report, clashes = _merge_relationship(stored, raw, rec_id)
+        before = reports.get(rid)
+        if before and before["action"] != "unchanged":   # listed twice in this bundle
+            report = {**before, **{k: [*before.get(k, []), *v] for k, v in report.items() if isinstance(v, list)}}
+        reports[rid] = report
+        errors += [{"severity": "hard", "code": "relationship_contradiction",
+                    "message": f"Relationship '{rid}' is stored with {field} {stored.get(field)!r}, but the bundle says "
+                               f"{raw.get(field)!r}. A bundle adds proofs and can't change that. Leave the field out, or "
+                               f"correct it first with `{command} {rid}`."} for field, command in clashes]
+    if bundle.get("relationships"):
+        out["relationships"] = [*rels.values(), *loose]
+    kept: Dict[str, List[str]] = {}
+    stay: List[Dict[str, Any]] = []
+    events = [ev for ev in bundle.get("events") or []]
+    if events and not relocate:
+        copies = _stored_events(store, {ev.get("id") for ev in events if isinstance(ev, dict) and ev.get("id")}, volumes)
+        for n, ev in enumerate(events):
+            if isinstance(ev, dict) and ev.get("id") in copies:
+                events[n], kept[ev["id"]], more = _merge_event([e for _, e in copies[ev["id"]]], ev, rec_id)
+                stay += more
+                known = [e for _, e in copies[ev["id"]]]
+                if ev.get("kind") and ev["kind"] != known[-1].get("kind") and _other_sources(known, rec_id):
+                    errors.append({"severity": "hard", "code": "event_contradiction",
+                                   "message": f"Event '{ev['id']}' is stored as {known[-1].get('kind')!r}, and another source "
+                                              f"proves it, but the bundle says {ev['kind']!r}. Give a new event its own ID, or "
+                                              f"correct the stored one first with `event update {ev['id']}`."})
+        out["events"] = events
+    return out, list(reports.values()), {eid: names for eid, names in kept.items() if names}, stay, errors
+
+
+def _relationship_warnings(reports: List[Dict[str, Any]]) -> List[str]:
+    out = []
+    for r in reports:
+        if r["action"] == "updated":
+            parts = [f"{what} {', '.join(r[key])}".replace(f"the evidence of {_UNLINKED}", _UNLINKED) for key, what in (
+                ("evidence_added", "added the evidence of"), ("evidence_replaced", "corrected the evidence of"),
+                ("filled", "added")) if r.get(key)]
+            out.append(f"Relationship {r['id']} was already stored: {'; '.join(parts)}. Its other evidence stays."
+                       + (f" The relationship is still {r['status']}." if r.get("status") else ""))
+        if r.get("kept"):
+            out.append(f"Relationship {r['id']} keeps its stored {', '.join(r['kept'])}; the bundle says otherwise. To "
+                       f"change it on purpose, use `relationship update {r['id']}`.")
+    return out
 
 
 def _plan_event_relocation(store, record, events_by_shard):
@@ -1231,8 +1491,10 @@ def apply_record_bundle(
                     "code": "duplicate_event_id",
                     "message": "Relocation requires one complete bundle entry for each event ID.",
                 }])
-        validate_record_bundle(store, bundle, db_path=target_db, allow_homonym=allow_homonym)
+        validate_record_bundle(store, bundle, db_path=target_db, allow_homonym=allow_homonym,
+                               relocate_events=relocate_events)
         bundle, _ = _move_outside_dates(bundle)
+        bundle, relationship_reports, kept_in_events, stay, _ = _add_to_stored(store, bundle, relocate_events)
 
         rec = dict(bundle["record"])
         rec["date"] = _normalize_date_field(rec.get("date"))
@@ -1256,24 +1518,20 @@ def apply_record_bundle(
         # An event id already stored is replaced whole, so report what changed. Relocation overwrites or removes
         # every copy in the canonical event files, so it reports each one of those that differs, with its file.
         canonical_events = {rel for rel, _, kind in store.iter_canonical_files() if kind == "events"}
-        stored_events: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
-        bundle_ids = {e.get("id") for e in bundle.get("events") or []}
-        for path in sorted(glob.glob(os.path.join(store.data_dir, "events", "*", "*.json"))):
-            for eid, old_ev in (read_json(path, {}) or {}).items():
-                if eid in bundle_ids:
-                    rel = os.path.relpath(path, store.root).replace("\\", "/")
-                    stored_events.setdefault(eid, []).append((rel, old_ev))
+        volumes = {rec_id: vol_id}
+        stored_events = _stored_events(store, {e.get("id") for e in bundle.get("events") or []}, volumes)
         replaced: List[Dict[str, Any]] = []
         ev_by_shard: Dict[str, Dict[str, Any]] = {}
         unlinked_copies: Dict[str, List[str]] = {}
         for raw_ev in bundle.get("events") or []:
             ev = dict(raw_ev)
             ev["date"] = _normalize_date_field(ev.get("date"))
-            if not ev.get("evidence"):
-                ev["evidence"] = [{"record_id": rec_id, "confidence": "doc", "note": ""}]
-            ev.setdefault("status", "accepted")
             stored_copies = stored_events.get(ev["id"], [])
-            ep = store.event_shard_path(ev, {rec_id: vol_id})
+            if not ev.get("evidence") or not (stored_copies or relocate_events):
+                ev["evidence"], _, _ = _merge_evidence([], ev.get("evidence"), rec_id)
+            ev.setdefault("status", "accepted")
+            # A stored event stays in the volume its first record picks, where `check` expects it.
+            ep = store.event_shard_path(ev, volumes if stored_copies and not relocate_events else {rec_id: vol_id})
             ep_rel = os.path.relpath(ep, store.root).replace("\\", "/")
             # A copy in unlinked/ is the event from before its record linked it to a volume: it moves, not stays.
             moved = [(rel, old_ev) for rel, old_ev in stored_copies if rel in canonical_events and rel != ep_rel
@@ -1286,7 +1544,8 @@ def apply_record_bundle(
                 changed = sorted(k for k in set(old_ev) | set(ev) if old_ev.get(k) != ev.get(k))
                 if changed:
                     shown = relocate_events or (rel, old_ev) in moved
-                    replaced.append({"id": ev["id"], "changed": changed, **({"file": rel} if shown else {})})
+                    replaced.append({"id": ev["id"], "changed": changed, **({"file": rel} if shown else {}),
+                                     **({"kept": kept_in_events[ev["id"]]} if ev["id"] in kept_in_events else {})})
             for rel, _ in moved:
                 unlinked_copies.setdefault(rel, []).append(ev["id"])
             ev_by_shard.setdefault(ep, {})[ev["id"]] = ev
@@ -1336,13 +1595,10 @@ def apply_record_bundle(
 
         # 4. Write relationships by bucket
         rel_by_shard: Dict[str, Dict[str, Any]] = {}
-        for raw_rel in bundle.get("relationships") or []:
-            rel = dict(raw_rel)
-            if not rel.get("evidence"):
-                rel["evidence"] = [{"record_id": rec_id, "confidence": "doc", "note": ""}]
-            rel.setdefault("status", "accepted")
-            rp = store.relationship_shard_path(rel["id"])
-            rel_by_shard.setdefault(rp, {})[rel["id"]] = rel
+        unchanged = {r["id"] for r in relationship_reports if r["action"] == "unchanged"}
+        for rel in bundle.get("relationships") or []:
+            if rel["id"] not in unchanged:
+                rel_by_shard.setdefault(store.relationship_shard_path(rel["id"]), {})[rel["id"]] = rel
         for rp, items in rel_by_shard.items():
             store.upsert_sharded_dict(rp, items)
             written_files.add(os.path.relpath(rp, store.root).replace("\\", "/"))
@@ -1355,7 +1611,7 @@ def apply_record_bundle(
                 existing_ex = list(existing_ex.values())
             by_ex_id = {x["id"]: x for x in existing_ex}
             for ex in bundle["exceptions"]:
-                ex_copy = dict(ex)
+                ex_copy = {**by_ex_id.get(ex["id"], {}), **{k: v for k, v in ex.items() if v not in _EMPTY}}
                 ex_copy.setdefault("record_id", rec_id)
                 ex_copy.setdefault("approved_at", datetime.date.today().isoformat())
                 by_ex_id[ex_copy["id"]] = ex_copy
@@ -1401,9 +1657,14 @@ def apply_record_bundle(
         if volume.get("portal") != "family" and rec.get("kind") != "page_text":
             warnings += address_warnings(bundle, rec, read_json(store.addresses_path(), {}), ont, all_exc,
                                          read_json(store.places_path(), {}))
-        warnings += [f"Replaced existing event {r['id']}{' in ' + r['file'] if r.get('file') else ''}; changed: {', '.join(r['changed'])}. Check that the bundle "
-                    "kept what the stored event had (to change one event, use person correct-event or "
-                    "person add-participant)." for r in replaced]
+        warnings += [f"Replaced existing event {r['id']}{' in ' + r['file'] if r.get('file') else ''}; changed: {', '.join(r['changed'])}. "
+                     + (f"Kept what the bundle leaves out: {', '.join(r['kept'])}. " if r.get("kept") else "")
+                     + "Check the changed fields (to change one event, use person correct-event or "
+                     "person add-participant)." for r in replaced]
+        warnings += [f"{p['person_id']} stays in event {p['event_id']} as {p['role']}, though the bundle leaves them out: "
+                     f"{', '.join(p['records'])} also proves this event. If the person was misread, use {_removal_hint(dict(p, alone=p['alone'] and not p['joined']))}."
+                     for p in stay]
+        warnings += _relationship_warnings(relationship_reports)
         warnings += stale_warnings
         warnings += form_warnings
         return {
@@ -1412,6 +1673,8 @@ def apply_record_bundle(
             "sync": sync_res,
             "affected_urls": urls,
             "replaced_events": replaced,
+            "relationships": relationship_reports,
+            "kept_participants": [{k: p[k] for k in ("event_id", "person_id", "role")} for p in stay],
             "warnings": warnings,
         }
 
