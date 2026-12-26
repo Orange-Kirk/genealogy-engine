@@ -220,6 +220,10 @@ def read(root: str, url: str, *, wait: float = 30.0, screenshot: Optional[str] =
                              f"the page reader does not read it")
     if src is not None and not src.automated_browser:
         return ReadResult(2, f"{src.name} does not allow automated browsers: {src.ban_message or src.note}")
+    if src is not None and src.consent_per_tool:
+        code, message, _ = layers(root, host, check="reader")
+        if code:
+            return ReadResult(code, message)
     env_path = os.path.join(root, ".env")
     has_proxy = credentials.is_set(PROXY_VAR, env_path)   # values are resolved (op read) only when a read needs them
     project = _project(root)
@@ -251,12 +255,19 @@ def read(root: str, url: str, *, wait: float = 30.0, screenshot: Optional[str] =
     if brake.stopped_until(key):   # before starting a browser for nothing
         return ReadResult(3, f"{group_name} is stopped in the brake; do other work and tell the user")
     stopped = []
+    denied = None
 
     def turn(_url: str) -> bool:
         """The brake turn right before each navigation (robots.txt, then the page), with a fresh stop check."""
+        nonlocal denied
         if group_name and _stopped(lambda: brake.wait_turn(key)):
             stopped.append(True)
             return False
+        if src is not None and src.consent_per_tool:
+            code, message, _ = layers(root, host, check="reader")
+            if code:
+                denied = ReadResult(code, message)
+                return False
         if override and not brake.override_for(site):   # ended or cleared during this read, the slot wait included
             stopped.append(True)
             return False
@@ -273,6 +284,8 @@ def read(root: str, url: str, *, wait: float = 30.0, screenshot: Optional[str] =
               "robots_agents": list(ROBOTS_AGENTS), "ignore_robots": bool(robots_ov)}
     try:
         page = (runner or subprocess_runner)(config, turn)
+        if denied:
+            return denied
         res = _judge(url, host, src, key, group_name, page, stopped, want_html, route, brake_route)
         if res.code == 1 and res.accepted and solver_on:
             try:
@@ -284,6 +297,8 @@ def read(root: str, url: str, *, wait: float = 30.0, screenshot: Optional[str] =
             else:
                 res = _hand_off(url, host, src, key, group_name, page, res, turn, stopped, want_html, route,
                                 brake_route, base, via, wait, solver_fetch or solver_request)
+                if denied:
+                    return denied
         if override and res.output:
             res.output["override"] = {"until": override["until"], "reason": override.get("reason", "")}
         if robots_ov and res.output:
@@ -606,9 +621,13 @@ def _ladder(root: str, key: str, workspace: str) -> list:
     results = brake.layer_results(key)
     robots_fail = brake.robots_denied(key)
     stop = brake.stop_layer(key)
+    src = sources.source_for(key)
+    per_tool = bool(src and src.consent_per_tool)
     rungs = []
     for name in brake.LAYERS:
-        applies, why_not, needs = True, "", name in ("robots", "browser")
+        if name == "script" and not per_tool:
+            continue
+        applies, why_not, needs = True, "", name in ("robots", "browser", "script") or (per_tool and name == "reader")
         if name == "reader" and not enabled(root):
             applies, why_not = False, "the page reader (Camoufox) is off in this workspace"
         elif name == "robots":
@@ -619,7 +638,7 @@ def _ladder(root: str, key: str, workspace: str) -> list:
             elif not enabled(root):
                 applies, why_not = False, "the page reader (Camoufox) is off in this workspace"
         elif name == "trawl":
-            needs = stop is not None or robots_fail
+            needs = per_tool or stop is not None or robots_fail
             if needs and not consent:
                 applies, why_not = False, ('it needs the user\'s yes here, and the owner has not set "layer_consent": '
                                            '"ask" in project.json')
@@ -682,7 +701,7 @@ def layers(root: str, site: Optional[str], *, check: Optional[str] = None, allow
            note: Optional[str] = None, result: Optional[str] = None, why: str = "", hours: float = 2.0,
            reason: str = "", clear: Optional[str] = None, list_only: bool = False, how: Optional[str] = None,
            source: str = "dialog"):
-    """`engine page layers`: the site's access layers (reader, robots, trawl, browser, user) with each layer's last
+    """`engine page layers`: the site's access layers (reader, robots, script, trawl, browser, user) with each layer's last
     result (the browser's per way: url or nav), stops, needed consent and this workspace's allowances, and the layer to
     try next: the one that last worked here, else the first open one. --check says whether a rung may be
     used now, --allow records the user's yes for one, --note records a rung's result, --clear forgets both.
@@ -715,6 +734,8 @@ def layers(root: str, site: Optional[str], *, check: Optional[str] = None, allow
         check_allow = brake.gate_allow_for(host, src.name, workspace, kind="check_allow")
         return 0, msg, {"site": key, "own_route": True, **({"gate_allowance": gate_allow} if gate_allow else {}),
                         **({"load_check_allowance": check_allow} if check_allow else {})}
+    if "script" in (check, allow, note, clear) and not (src and src.consent_per_tool):
+        return 2, "the script layer does not apply to this site", {}
     if clear:
         return 0, "", {"site": key, "layer": clear, "cleared_allowance": brake.clear_layer_allow(key, clear, workspace),
                        "cleared_result": brake.clear_layer_result(key, clear)}
@@ -734,7 +755,7 @@ def layers(root: str, site: Optional[str], *, check: Optional[str] = None, allow
         return 0, "", out
     if allow:
         project = _project(root)
-        if allow in ("reader", "user"):
+        if allow == "user" or (allow == "reader" and not (src and src.consent_per_tool)):
             return 2, f"the {allow} layer needs no allowance", {}
         if source not in brake.CONSENT_SOURCES:
             return 2, ("--source is dialog (the user's answer in the question dialog) or chat (the user's own words "
@@ -746,7 +767,7 @@ def layers(root: str, site: Optional[str], *, check: Optional[str] = None, allow
         if allow == "robots" and project.get("robots_override") != "ask":
             return 2, ('reading against robots.txt is not allowed in this workspace; the workspace owner allows it with '
                        '"robots_override": "ask" in project.json'), {}
-        if allow in ("trawl", "browser") and project.get("layer_consent") != "ask":
+        if allow != "robots" and project.get("layer_consent") != "ask":
             return 2, (f'opening the {allow} layer is not allowed in this workspace; the workspace owner allows it with '
                        '"layer_consent": "ask" in project.json'), {}
         if allow == "trawl" and brake.robots_denied(key) and project.get("robots_override") != "ask":
