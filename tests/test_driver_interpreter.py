@@ -232,6 +232,23 @@ def test_a_commit_without_its_python_stops_with_a_clear_message(tmp_path, monkey
     assert result.returncode != 0 and str(python) in result.stderr and "hook install" in result.stderr
 
 
+@pytest.mark.parametrize("platform,launcher", [("win32", "py -3"), ("linux", "python3")])
+def test_repair_hints_use_the_platform_launcher(tmp_path, monkeypatch, platform, launcher):
+    from engine.core import merge_driver
+    from engine.core.hooks import _guard_script_content, _hook_script_content
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(merge_driver, "launch_command", lambda *args: "missing -I -X utf8 cli.py")
+    hook = _hook_script_content("missing -I -X utf8 cli.py hook check")
+    assert f"{launcher} -I -X utf8 <engine>/cli.py hook install" in hook
+    for script in (hook, _guard_script_content("pre-rebase"), merge_driver.driver_command("json", str(tmp_path))):
+        assert f"{launcher} -I -X utf8 <engine>/cli.py merge-driver install" in script
+        assert "{repair}" not in script
+    if platform == "win32":
+        assert "python.exe" in hook
+        assert "python3 -I" not in hook
+
+
 def test_no_repository_gives_no_finding(tmp_path):
     assert git_launch_findings(str(tmp_path)) == []
     assert shutil.which("git") is None or os.path.isdir(tmp_path)

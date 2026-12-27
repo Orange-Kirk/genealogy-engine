@@ -19,7 +19,7 @@ import sys
 from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .interpreter import launch_command, require_repository_top
+from .interpreter import launch_command, repair_command, require_repository_top
 
 ABSENT = object()
 
@@ -412,15 +412,15 @@ _FALLBACK = (
     "echo 'genealogy-engine: the merge driver did not run for' %P >&2; "
     "if [ $m -gt 127 ]; then echo '  The file holds only one side, because Git could not merge it either.' >&2; "
     "else echo '  The file holds both sides, unchecked. Do not add it as it is.' >&2; fi; "
-    "echo '  Run git rebase --abort (or git merge --abort), then merge-driver install with the Python of the system,"
-    " and try again.' >&2; exit 1"
+    "echo '  Run git rebase --abort (or git merge --abort), then {repair}, and try again.' >&2; exit 1"
 )
 
 
 def driver_command(kind: str, root: str) -> str:
     """Shell command Git runs for a driver; uses a Python that stays and this engine checkout."""
     registered = _git(root, "config", "--get", f"merge.genealogy-{kind}.driver").stdout.strip()
-    return f"{launch_command(root, registered)} merge-driver {kind} %O %A %B %P{_FALLBACK}"
+    fallback = _FALLBACK.replace("{repair}", repair_command("merge-driver install"))
+    return f"{launch_command(root, registered)} merge-driver {kind} %O %A %B %P{fallback}"
 
 
 def install_merge_drivers(root: str, subfolder: bool = False) -> Dict[str, Any]:

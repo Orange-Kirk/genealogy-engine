@@ -26,6 +26,11 @@ _US_DETAIL_RE = re.compile(
     r"USA|U\.S\.A\.|United\s+States)\b)|\b(?:IA|MN)\b"
 )
 _EUROPEAN_COUNTRIES = frozenset({"CZ", "AT", "DE", "SK", "FR", "IT", "PL", "HU"})
+_REGISTRY_ACTS = {
+    kind: pair
+    for pair in (("birth", "baptism"), ("marriage", "banns"), ("death", "burial"))
+    for kind in pair
+}
 
 INF = 100000
 # Years on either side that an "about" date may be off.
@@ -730,12 +735,33 @@ def run_reasoner(
     for row in con.execute("SELECT event_id, record_id FROM event_evidence WHERE record_id IS NOT NULL"):
         ev_recs[row["event_id"]].append(row["record_id"])
 
+    # A family date can stand alone. A register may give the missing place.
+    register_volumes = {vid for rows in jurisdictions.values() for j in rows
+                        if j["kind"] in ("parish", "civil_registry", "commune") for vid in j["volume_ids"]}
+    register_kinds = {"parish", "parish_register", "civil_registry", "civil_register"}
+    missing_place_ids = sorted(
+        eid for eid, ev in events_by_id.items()
+        if not ev["place_id"] and ont.event_kinds.get(ev["kind"], {}).get("requires_place_or_year")
+        and (not only_main_component or any(p["person_id"] in scope_ids for p in ev_parts[eid]))
+    )
+    for eid in missing_place_ids:
+        for rid in ev_recs.get(eid, []):
+            vid, _, vkind, rkind = rec_volume.get(rid, ("", "", "", ""))
+            if vkind in non_registry_kinds or rkind in non_registry_kinds:
+                continue
+            if rkind in _REGISTRY_ACTS and rkind not in _REGISTRY_ACTS[events_by_id[eid]["kind"]]:
+                continue
+            if vid in register_volumes or vkind in register_kinds:
+                add_finding("register_missing_place", [eid],
+                            f"Check the register for the place of {events_by_id[eid]['kind']} {eid}")
+                break
+
     # 3A: Jurisdiction + Historical regime checks on events
     cz_hist = ont.adapters.get("cz", {}).get("historical_rules", {})
     fr_hist = ont.adapters.get("fr", {}).get("historical_rules", {})
     for eid, ev in events_by_id.items():
         pl_id, yr = ev.get("place_id"), ev.get("year")
-        if pl_id and yr and pl_id in jurisdictions and ev["kind"] in ("birth", "baptism", "marriage", "banns", "death", "burial"):
+        if pl_id and yr and pl_id in jurisdictions and ev["kind"] in _REGISTRY_ACTS:
             reg_jurs = [
                 j for j in jurisdictions[pl_id]
                 if j["kind"] in ("parish", "civil_registry", "commune")
@@ -755,6 +781,10 @@ def run_reasoner(
                 for rid in ev_recs.get(eid, []):
                     vid, vtitle, vkind, rkind = rec_volume.get(rid, ("", "", "", ""))
                     if vkind in non_registry_kinds or rkind in non_registry_kinds:
+                        continue
+                    # A different act can mention the event (e.g. age at marriage).
+                    # Keep checking unclassified records and the event's own register pair.
+                    if rkind in _REGISTRY_ACTS and rkind not in _REGISTRY_ACTS[ev["kind"]]:
                         continue
                     if vid and vid not in all_vids:
                         ftitle = fold_ascii(vtitle)
@@ -869,6 +899,7 @@ def run_reasoner(
     info_list = [f for f in findings if f.severity == "info" and not f.exception_id]
     suppressed_info = [f for f in findings if f.severity == "info" and f.exception_id]
     return {
+        "missing_place_ids": missing_place_ids,
         "hard_count": len(active_hard),
         "soft_count": len(active_soft),
         "suppressed_soft_count": len(suppressed_soft),

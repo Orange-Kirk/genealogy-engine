@@ -1,6 +1,7 @@
 """The organic couple chart on A3 to A0, and how a small family grows on the sheet. Everyone is invented."""
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 
@@ -14,6 +15,7 @@ import couple_fixture as fx  # noqa: E402
 from engine.core import organic_chart  # noqa: E402
 from engine.core.charts import render_chart  # noqa: E402
 from engine.core.couple_chart import ChartDoesNotFit  # noqa: E402
+from engine.core.couple_render import chart_html  # noqa: E402
 from test_couple_chart import _can_render_pdf, _pdf_boxes  # noqa: E402
 from test_descendant_chart import _assert_clean  # noqa: E402
 from test_organic_chart import assert_owners_are_clear, fid, fr, full, lay, visible, words  # noqa: E402,F401
@@ -131,6 +133,60 @@ def test_a_small_family_grows_and_its_title_does_not(tmp_path, monkeypatch, shap
     assert grown.generations == plain.generations and sorted(grown.names) == sorted(plain.names)
     title = max(t.size_pt for t in plain.pages[0].texts if t.y < 60)
     assert max(t.size_pt for t in grown.pages[0].texts if t.y < 60) == pytest.approx(title, rel=.02)
+
+
+def test_year_retries_only_place_headings_for_a_better_sheet(fr, monkeypatch):
+    con = fr[1]
+    family, _ = organic_chart._Selection(con, "couple", fid(con, "A"), None, "wings", 3, 1, None, "shared").family(3, 1)
+    fmt = organic_chart.PLATE_FORMATS["poster"]
+    made = organic_chart._fit(family, fmt, None, "wings", patient=True)
+    assert made is not None
+    # All six attempts lose the same year, so none can win.
+    monkeypatch.setattr(organic_chart, "_without_years", lambda sheet: [sheet.names[0].ask.id])
+    monkeypatch.setattr(organic_chart._Attempt, "labels", lambda self: pytest.fail("placing discarded headings"))
+    assert organic_chart._with_more_years(made, family, fmt, None, "wings") is made
+
+
+def test_short_legend_reuses_the_drawing(fr, monkeypatch):
+    from engine.core import year_text
+
+    calls, place = [], organic_chart.branch_names.place
+
+    def counted(*args, **kwargs):
+        calls.append(year_text.sign_notes())
+        return place(*args, **kwargs)
+
+    monkeypatch.setattr(organic_chart.branch_names, "place", counted)
+    monkeypatch.setattr(year_text, "sign_legend", lambda *_: "≈ vers")
+    sheet = couple(fr[1], fid(fr[1], "A"), "wings", "poster")
+    assert "≈ vers" in words(sheet)
+    assert calls and not any(calls)
+
+
+def test_rough_years_match_the_original_sheet(tmp_path):
+    _, con = fx.build_workspace(tmp_path, "fr", extended=True)
+    try:
+        con.execute("UPDATE person_computed SET birth_precision='approx', death_precision='before'")
+        sheet = couple(con, fid(con, "A"), "wings", "page")
+    finally:
+        con.close()
+    assert "≈ vers · < avant" in words(sheet)
+    # Complete HTML of the same invented family at be497ff3, before layout reuse.
+    assert hashlib.sha256(chart_html(sheet).encode()).hexdigest() == \
+        "d339cebae5128045b42504a59af47c206a0c8dd7c925ad7ba869c085fd5115d0"
+
+
+def test_growth_has_its_own_attempt_limit_even_at_the_same_size(fr, monkeypatch):
+    fit, limits = organic_chart._fit, []
+
+    def counted(*args, **kwargs):
+        limits.append(kwargs.get("attempts"))
+        return fit(*args, **kwargs)
+
+    monkeypatch.setattr(organic_chart, "_fit", counted)
+    monkeypatch.setattr(organic_chart, "_GROWTH", (1.0, 1.0))
+    couple(fr[1], fid(fr[1], "A"), "wings", "poster")
+    assert 6 in limits
 
 
 def test_growing_is_given_up_early(full, monkeypatch):
