@@ -39,8 +39,8 @@ from .db import (
     default_db_path,
     sync_db,
 )
-from .interpreter import (GUARD_HOOKS, GUARD_SCRIPT, HOOK_MARKER, hook_file, launch_command, registered_hook_command,
-                          require_repository_top)
+from .interpreter import (GUARD_HOOKS, HOOK_MARKER, guard_script, hook_file, launch_command, registered_hook_command,
+                          repair_command, require_repository_top)
 from .ontology import load_ontology
 from .reasoner import run_reasoner
 from .skills_sync import ENGINE_SKILLS_DIR, skills_drift
@@ -544,11 +544,11 @@ def _hook_script_content(command: str) -> str:
         f"{HOOK_MARKER}\n"
         "# Installed by `python -I -X utf8 -m engine hook install`\n"
         "set -e\n"
-        + _SKIP.replace("{name}", "pre-commit") + GUARD_SCRIPT +
+        + _SKIP.replace("{name}", "pre-commit") + guard_script() +
         f"set -- {shlex.quote(shlex.split(command)[0])}\n"
         'if ! "$1" -I -c "" >/dev/null 2>&1; then\n'
         '  echo "genealogy pre-commit: the hook can\'t start its Python: $1" >&2\n'
-        '  echo "  Nothing was checked or committed. Repair it: python3 -I -X utf8 <engine>/cli.py hook install" >&2\n'
+        f'  echo "  Nothing was checked or committed. Repair it: {repair_command("hook install")}" >&2\n'
         "  exit 1\n"
         "fi\n"
         f"exec {command}\n"
@@ -558,7 +558,7 @@ def _hook_script_content(command: str) -> str:
 def _guard_script_content(name: str) -> str:
     """A hook in plain shell. `git rebase --continue` runs prepare-commit-msg but not pre-commit."""
     return ("#!/bin/sh\n" f"{HOOK_MARKER}\n" "# Installed by `python -I -X utf8 -m engine hook install`\n"
-            + _SKIP.replace("{name}", name) + GUARD_SCRIPT)
+            + _SKIP.replace("{name}", name) + guard_script())
 
 
 def _write_hook(path: str, text: str) -> None:
