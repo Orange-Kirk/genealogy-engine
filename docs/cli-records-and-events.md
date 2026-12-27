@@ -152,6 +152,16 @@ Facts added to the kept person's events and relationships after the merge stay w
 
 The record then holds the time, the user and the reason of the undo, and a second undo is refused. For places and addresses the research log gets a line too, without the reason. Records written before this format hold whole files under `before` and can't be undone. Never copy those files back, because that wipes every later change in them. Merge records contain names, also of living people; no page, search index or export reads them.
 
+### Checking old merge records
+
+Get the owner's approval before a dry run on real data. Run `merge compact` in a temporary copy with full Git history. The default dry run reports how many records passed the checks, how many it skipped, the stage where each skip occurred and the change in bytes. Check those figures with the owner before running `merge compact --apply`. The latter replaces only records that passed, one at a time. Running it again leaves converted records alone. It never rewrites Git history.
+
+The converter finds the commit that added each record. It replays the merge on the saved files in a temporary directory and checks that undoing the replay restores the saved JSON, including list order. It then checks the entries the replay changed against the commit. After undoing those changes in memory on the committed files, it counts entries that still differ from the saved files. The converter skips the record if any such entry mentions either merged ID. Other differences stay outside the undo record.
+
+The report gives `unexplained_entries` for each record. The total counts only records that passed. To inspect the differences before applying the conversion, compare `git show <commit>:<file>` for each affected file with its copy under `before` in the old record. Use the commit from the dry run. The check cannot tell what caused those differences.
+
+The converter retains the original actor, time and reason. `merge list` marks converted records with `"converted": true`. The old snapshots cannot establish which earlier consistency problems the merge resolved, so undo gets no exemptions. Check the current data with `merge undo <merge_id> --dry-run` before undoing a converted merge.
+
 ### Stated ages and age backfill
 
 Set, change, or clear one participant's stated age with `person set-age <event_id> <person_id> "23"` (`--clear` removes it, `--role` picks one participation when the person takes part twice).
