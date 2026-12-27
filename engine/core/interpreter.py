@@ -144,6 +144,14 @@ def registered_hook_command(path: str) -> Optional[str]:
     return next((line[len("exec "):] for line in text.splitlines() if line.startswith("exec ")), None)
 
 
+def repair_command(action: str, entry: str = "<engine>/cli.py") -> str:
+    """A hint only. The registered interpreter may be gone, and Windows python3 may open the Store."""
+    args = f"-I -X utf8 {entry} {action}"
+    if sys.platform == "win32":
+        return f"py -3 {args} (if py is unavailable, replace py -3 with the full path to python.exe)"
+    return f"python3 {args}"
+
+
 def git_launch_findings(root: str) -> List[str]:
     """What is wrong with the Python registered for the merge drivers and the pre-commit hook, one text for each."""
     out = []
@@ -160,17 +168,18 @@ def git_launch_findings(root: str) -> List[str]:
                 state = ("does not exist" if not place else "is in a temporary place, a cache or a virtual environment"
                          if not is_lasting(place) else "does not start")
                 out.append(f"Git's {what} start {path}, which {state}. Until this is repaired, don't merge or rebase. "
-                           f"Repair it with the system's Python: python3 -I -X utf8 -m engine {repair}")
+                           f"Repair it: {repair_command(repair, '-m engine')}")
+    drivers_hint = repair_command("merge-driver install", "-m engine")
     if any(driver and "git merge-file" not in driver for driver in drivers) and not any("merge drivers" in m for m in out):
         out.append("Git's merge drivers were registered by an older engine. If one can't start, Git leaves only one side in "
-                   "the file. Register them again: python3 -I -X utf8 -m engine merge-driver install")
+                   f"the file. Register them again: {drivers_hint}")
     if not any(drivers) and "merge=genealogy-" in _read_text(os.path.join(root, ".gitattributes")):
         out.append("Git's merge drivers are not registered in this clone, so Git merges data files line by line and leaves "
-                   "conflict markers even in the logs. Register them: python3 -I -X utf8 -m engine merge-driver install")
+                   f"conflict markers even in the logs. Register them: {drivers_hint}")
     absent = [name for name in GUARD_HOOKS if not os.path.exists(hook_file(root, name))]
     if hook_command and any(drivers) and absent:
         out.append(f"Git's {' and '.join(absent)} hook is not installed. It stops a rebase whose merge driver can't "
-                   "start. Install it: python3 -I -X utf8 -m engine hook install")
+                   f"start. Install it: {repair_command('hook install', '-m engine')}")
     return out
 
 
@@ -191,9 +200,14 @@ for kind in json jsonl news; do
   if ! "$1" -I -c "" >/dev/null 2>&1; then
     echo "genealogy-engine: Git's merge driver can't start: $1" >&2
     echo "  A merge or rebase now would leave data files with only one side in them, so this stops here." >&2
-    echo "  Repair it with the system's Python: python3 -I -X utf8 <engine>/cli.py merge-driver install" >&2
+    echo "  Repair it: {repair}" >&2
     echo "  In the middle of a rebase or merge: git rebase --abort or git merge --abort, repair, and start again." >&2
     exit 1
   fi
 done
 """
+
+
+def guard_script() -> str:
+    """Fill in the repair hint when the hook is written. No Python is needed to display it."""
+    return GUARD_SCRIPT.replace("{repair}", repair_command("merge-driver install"))
