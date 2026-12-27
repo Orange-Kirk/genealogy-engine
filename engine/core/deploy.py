@@ -27,7 +27,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from . import invites
 from .layout import folder
-from .storage import read_json
+from .storage import read_json, write_json_atomic
 
 NETLIFY_CLI = "netlify-cli@27.20.1"
 REQUIRED = ("NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID")
@@ -172,17 +172,29 @@ def _discard(deploy_id: str, token: str) -> None:
     urllib.request.urlopen(req, timeout=60).close()
 
 
+# Paths relative to web/. Preserve the sibling imports without copying the rest of the engine or workspace.
+_BUILD_INPUTS = (
+    "src", "gate", "scripts", "package.json", "package-lock.json", "tsconfig.json", "astro.config.mjs", "netlify.toml",
+    "../ontology/glossary.json", "../ontology/year_words.json",
+)
+
+
 def _build_library(root: Path, source: Path, stage: Path) -> List[str]:
     """Build the private site and a fresh catalog from one isolated database."""
     from .db import sync_db
 
+    if stage.parent.resolve() == Path(folder(root, "work")).resolve():
+        raise DeployError("The web project and ontology need an isolated staging directory.")
     project = read_json(root / "project.json", {})
     if not invites.load(root):
         raise DeployError("Add an invite before building the private site.")
-    for name in ("src", "gate", "scripts"):
-        shutil.copytree(source / name, stage / name)
-    for name in ("package.json", "package-lock.json", "tsconfig.json", "astro.config.mjs", "netlify.toml"):
-        shutil.copyfile(source / name, stage / name)
+    for name in _BUILD_INPUTS:
+        src, dest = source / name, stage / name
+        if src.is_dir():
+            shutil.copytree(src, dest)
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
     db = stage / "engine.sqlite"
     sync_db(str(root), db_path=str(db))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("NETLIFY_", "GENEALOGY_"))}
@@ -233,6 +245,49 @@ def _bundle_books(stage: Path, project: dict) -> List[str]:
     return paths
 
 
+def _book_redirects(stage: Path, work: Path, history: Path) -> list:
+    """Resolve old downloads by family and edition, as the SSR book endpoint does. Only the
+    files just copied by _bundle_books can be targets. No family names go into the rules."""
+    from .book_library import KEEP_LINKS
+
+    def volumes(data):
+        return {str(i): [v["slug"], v["edition"]] for i, v in enumerate(data["volumes"])}
+
+    current = read_json(stage / "books/catalog.json")
+    if not current:
+        return []
+    generation = current["id"]
+    # Each deployment builds in an empty directory. Keep production links independently
+    # of the local library, whose catalog can change between two deployments.
+    saved = read_json(history, [])
+    local = read_json(work / "books/catalog.json", {})
+    if not isinstance(saved, list) or not isinstance(local, dict):
+        raise ValueError("Invalid book catalog or link history.")
+    previous = dict(local.get("previous", {}))
+    if local.get("id"):
+        previous[local["id"]] = volumes(local)
+    previous.update(saved)
+    lines = []
+    for old, entries in previous.items():
+        if not re.fullmatch("[0-9a-f]{32}", old) or not isinstance(entries, dict):
+            raise ValueError("Invalid book generation in link history.")
+        if old == generation:
+            continue
+        for number, family in entries.items():
+            if not re.fullmatch("[0-9]+", number) or not isinstance(family, list) or len(family) != 2:
+                raise ValueError("Invalid book volume in link history.")
+            matches = [v for v in current["volumes"] if [v["slug"], v["edition"]] == family]
+            if len(matches) != 1:
+                continue
+            volume = matches[0]
+            for name in [volume["file"], *volume["images"]]:
+                suffix = name.lstrip("0123456789")
+                lines.append(f"/books/{old}/{number}{suffix} /books/{generation}/{name} 302\n")
+    with (stage / "dist-static/_redirects").open("a", encoding="utf-8", newline="\n") as out:
+        out.writelines(lines)
+    return [*saved, [generation, volumes(current)]][-KEEP_LINKS:]
+
+
 def deploy_netlify(root, web_dir, prod: bool = True, message: Optional[str] = None, **options) -> int:
     """Rebuild invite-only deployments, including drafts. Open sites keep their print build."""
     root = Path(root).resolve()
@@ -246,12 +301,18 @@ def deploy_netlify(root, web_dir, prod: bool = True, message: Optional[str] = No
     work = Path(folder(str(root), "work"))
     work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="family-site-", dir=work) as directory:
-        stage = Path(directory)
+        stage = Path(directory) / "web"
+        stage.mkdir()
+        history = work / "netlify-book-links.json"
         try:
             paths = _build_library(root, Path(web_dir).resolve(), stage)
-        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            links = _book_redirects(stage, work, history)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError) as exc:
             raise DeployError(f"Book build failed before upload: {exc}") from exc
-        return _upload_static(root, stage, book_paths=paths, **options)
+        result = _upload_static(root, stage, book_paths=paths, **options)
+        if prod and result == 0 and links:
+            write_json_atomic(history, links)
+        return result
 
 
 def _upload_static(root, web_dir, prod: bool = True, message: Optional[str] = None,

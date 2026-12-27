@@ -553,6 +553,47 @@ _SOURCE_LIST: Tuple[Source, ...] = (
         ),
     ),
     Source(
+        name="cevh",
+        hosts=("evidencevh.mo.gov.cz",),
+        request_gap=5.0,
+        image_gap=5.0,
+        note="Czech Ministry of Defence register of war graves (death_sources.py war-dead): public, no robots.txt.",
+    ),
+    Source(
+        name="ceskehrbitovy",
+        hosts=("ceskehrbitovy.cz",),
+        request_gap=5.0,
+        image_gap=5.0,
+        script_paths=re.compile(r"/(?!(?:admin|obce|village|nahledhm)(?:/|$))"),
+        ban_message=(
+            "The robots.txt of ceskehrbitovy.cz disallows /admin/, /obce/, /village/ and /nahledhm/. Search with "
+            "death_sources.py, which stays on the allowed pages. Do not work around this."
+        ),
+        note="Mapped Czech municipal cemeteries (death_sources.py graves): at most 15 names per search.",
+    ),
+    Source(
+        name="pohrebniradce",
+        hosts=("pohrebniradce.cz",),
+        request_gap=10.0,
+        image_gap=10.0,
+        note=(
+            "Czech death notices (death_sources.py notices). The site's rules let AI services read and quote pages with a "
+            "link, and forbid copying a substantial part of the database: single-name searches only."
+        ),
+    ),
+    Source(
+        name="tichavzpominka",
+        hosts=("tichavzpominka.cz",),
+        consent_per_tool=True,
+        script_paths=_NO_SCRIPTS,
+        ban_message=(
+            "Ticha vzpominka's terms (section 10) forbid repeated automated download, single records included, and its "
+            "robots.txt disallows the name search. Have the user search in a normal browser, or explain this and ask before "
+            "using each tool (genealogy-core, graves-and-notices.md). Do not work around this."
+        ),
+        note="Tichá vzpomínka (Czech death notices since 2026): no scripts, terms forbid automated download.",
+    ),
+    Source(
         name="libramemoria",
         automated_browser=False,
         hosts=("libramemoria.com",),
@@ -692,7 +733,8 @@ def access_policy(src: Source) -> Tuple[str, str]:
     if not src.automated_browser:
         return "manual_only", "manual only (no scripts, no automated browser)"
     if src.consent_per_tool:
-        return "consent_per_tool", "each tool needs the user's yes, browser batches also need a ticket"
+        return "consent_per_tool", "each tool needs the user's yes" + (
+            ", browser batches also need a ticket" if src.browser is not None else "")
     if src.own_route:
         return "browser_only", "browser only" + (", with a ticket" if src.browser is not None else "")
     if src.ban_message is None:

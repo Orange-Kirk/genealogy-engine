@@ -103,7 +103,7 @@ For accurate page breaks, export directly to PDF. The exporter measures rows wit
 
 ## Family branches page
 
-A lineage or surname book has a "Family branches" page in its overview when the lineage has branches to show. A family book has the page for its primary lineage. It holds the [branch tree](couple-chart.md#branch-tree), a table of the coloured branches with years, number of people and page references, and the families without a proven link. Names stand beside the dots as on the [A4 chart](couple-chart.md#branch-tree). A reference leads to the branch's chapter, or to its founder in the register when there is no chapter. The page takes the place of the timeline of lines. A lineage too small for the page keeps the timeline, and branch books do not have the page.
+A lineage or surname book has a "Family branches" page in its overview when the lineage has branches to show. A family book has the page for its primary lineage. It holds the [branch tree](couple-chart.md#branch-tree), a table of the coloured branches with years, number of people and page references, and the families without a proven link. Names stand beside the dots as on the [A4 chart](couple-chart.md#branch-tree). The main line gets space first. On a crowded tree its birth years can sit below the names. A reference leads to the branch's chapter, or to its founder in the register when there is no chapter. The page takes the place of the timeline of lines. A lineage too small for the page keeps the timeline, and branch books do not have the page.
 
 A "Who is who" list follows the page. It gives every parent with their children in the order they stand on the tree, including the families without a proven link, and links to the people who have an entry in the book.
 
@@ -263,6 +263,17 @@ Run one publication per workspace at a time. The guard sees these markers only. 
 Links from the last 20 sets lead to the same volume of the current set. They never open an old file.
 
 ## Netlify deployments
+
+Before deploying an invite-only site, check each item on the draft. Get the owner's approval before uploading a draft or publishing it.
+
+- [ ] Open every listed PDF with an invite and check the previews.
+- [ ] Compare the old addresses with the generated `_redirects` file. Try a former person address in each language and a download and preview from an earlier set. Check the family and edition. Check that no address identifies a living or restricted person.
+- [ ] Run the refusal test without an invite or saved cookies. The homepage, person pages, old addresses, PDFs and previews must all return the invite login with HTTP 401. Check that no page or file gets through.
+- [ ] Confirm the owner approved this deployment.
+
+The static build sends former IDs and page names in `legacy_ids` straight to the person's current page. These former addresses work with both the ancestor and relative prefixes in English, Czech and French. The current page name works only under its current prefix. The build skips ambiguous addresses, missing pages, living people and people with restrictions.
+
+The invite-only deploy adds old book links when it copies the downloads. It matches the family and edition in the local library catalog and the last 20 production sets. Keep `netlify-book-links.json` in the workspace work directory when moving deployments to another machine. The file records volume numbers, families and editions. Check older hand-written links separately if neither source records their set.
 
 Run `python -I -X utf8 vendor/engine/cli.py deploy netlify` from the workspace. Add `--draft` to check a preview. Both commands rebuild every volume when `site.auth_mode` is `netlify-invites`, even if the previous books are current. Install Node.js, npm, uv and the WeasyPrint system libraries first. Allow space in the workspace work directory for the database, media, books and static site.
 

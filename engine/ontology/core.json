@@ -9,7 +9,8 @@
   "record_kinds": [
     "birth", "baptism", "marriage", "banns", "divorce", "death", "burial",
     "residence", "census", "occupation", "military", "membership", "migration", "legitimation",
-    "property", "cadastre", "succession", "fiscal", "index", "page_text", "other"
+    "property", "cadastre", "succession", "fiscal", "index", "page_text",
+    "family_tree", "family_document", "family_testimony", "interview", "gravestone", "correspondence", "other"
   ],
   "organization_kinds": [
     "company", "trade", "association", "owners_association", "cooperative",
@@ -68,7 +69,7 @@
       "required_roles": ["principal"],
       "allowed_roles": ["principal", "father", "mother", "godparent", "midwife", "officiant", "witness", "mentioned"],
       "role_cardinality": {"principal": [1, 1], "father": [0, 1], "mother": [0, 1]},
-      "requires_place": true,
+      "requires_place_or_year": true,
       "after_event": "birth",
       "sets_life_bound": "alive_or_birth"
     },
@@ -77,7 +78,7 @@
       "required_roles": ["groom", "bride"],
       "allowed_roles": ["groom", "bride", "father", "mother", "witness", "officiant", "mentioned"],
       "role_cardinality": {"groom": [1, 1], "bride": [1, 1]},
-      "requires_place": true,
+      "requires_place_or_year": true,
       "sets_life_bound": "alive"
     },
     "banns": {
@@ -108,7 +109,7 @@
       "required_roles": ["principal"],
       "allowed_roles": ["principal", "spouse", "father", "mother", "officiant", "witness", "mentioned"],
       "role_cardinality": {"principal": [1, 1]},
-      "requires_place": true,
+      "requires_place_or_year": true,
       "after_event": "death",
       "sets_life_bound": "post_death"
     },
@@ -228,7 +229,7 @@
     "marriage_age_soft": {"severity": "soft", "description": "Spouse age at marriage unusually young"},
     "participant_min_age_soft": {"severity": "soft", "description": "Witness/godparent unusually young for role"},
     "max_age_soft": {"severity": "soft", "description": "Lifespan exceeds 100 years"},
-    "jurisdiction_mismatch": {"severity": "soft", "description": "Record parish/civil registry does not match place jurisdiction for the event year"},
+    "jurisdiction_mismatch": {"severity": "soft", "description": "The register for the act does not match the place's jurisdiction in the event year."},
     "geographic_jump": {"severity": "soft", "description": "Consecutive dated events for the same person jump an unusual distance in a short time"},
     "place_country_mismatch": {"severity": "soft", "description": "Event place country conflicts with an explicit country or state named in the event detail"},
     "parent_name_sex_mismatch": {"severity": "soft", "description": "Parent given name appears to conflict with their recorded sex (possible swapped father/mother)"},
@@ -237,6 +238,7 @@
     "organization_modern_role_underage": {"severity": "soft", "description": "Person is younger than 18 at a modern official organisation role"},
     "search_window_inferred": {"severity": "info", "description": "Inferred birth/death search window from temporal graph propagation"},
     "missing_jurisdiction_data": {"severity": "info", "description": "Place has no jurisdiction record covering the event year"},
+    "register_missing_place": {"severity": "info", "description": "Check the parish or civil register for the missing event place"},
     "cross_record_name": {"severity": "info", "description": "A person's given name or surname is read three different ways, or two ways with no majority, across their records"},
     "cross_record_birth_surname": {"severity": "info", "description": "A woman's birth surname is read three different ways, or two ways with no majority, across her records"},
     "cross_record_birth_year": {"severity": "info", "description": "Ages given in a person's records imply birth years more than 2 years apart (5 past age 60)"},

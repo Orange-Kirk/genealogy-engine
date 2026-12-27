@@ -443,3 +443,63 @@ def test_the_drawn_dots_are_the_people_reported(family):
 
     sheet = layout_branch_tree(load_inputs(family[2]), "vole", "page")
     assert sum(color != "paper" for *_, color in sheet.pages[0].dots) == len(sheet.drawn) == len(set(sheet.drawn)) == 64
+
+
+@pytest.mark.parametrize("locale, note", [
+    ("cs", "Na listu chybí roky, počet lidí: 1"),
+    ("fr", "Années absentes de la feuille, personnes : 1"),
+    ("en", "Years missing on this sheet, people: 1"),
+])
+def test_missing_years_count_each_named_person_once_and_only_on_the_tree(family, locale, note):
+    from dataclasses import replace
+    from engine.core.branches import load_inputs
+
+    inputs = load_inputs(family[2])
+    inputs.people["L2"] = replace(inputs.people["L2"], death=1933)
+    inputs.people["L3"] = replace(inputs.people["L3"], death=1901, hidden_events=frozenset({"death"}))
+    inputs.people["Cyrilx1"] = replace(inputs.people["Cyrilx1"], death=1910)
+    small = branch_chart.layout_branch_tree(inputs, "vole", "page", locale=locale)
+    assert note in words(small.pages[0]) and small.years_left_out == 1
+    assert all(note not in words(p) for p in small.pages[1:])
+    large = branch_chart.layout_branch_tree(inputs, "vole", "a0", locale=locale)
+    assert "1933" in words(large.pages[0]) and large.years_left_out == 0
+    assert note not in words(large.pages[0])
+
+
+@pytest.mark.parametrize("second", ["too_small", "zero", "another_line"])
+def test_missing_years_footer_uses_the_final_layout(family, monkeypatch, second):
+    from engine.core.year_text import left_out_note
+
+    finish = branch_chart._Sheet.finish
+    passes = []
+
+    def finish_with_years(sheet, *args, **kwargs):
+        finish(sheet, *args, **kwargs)
+        passes.append(sheet)
+        if len(passes) == 1:
+            sheet.missing_years = {"L2"}
+        elif second == "too_small":
+            raise branch_chart.Fit()
+        else:
+            sheet.missing_years = set() if second == "zero" else {"L2", "L3"}
+
+    footer = branch_chart.Plate.footer
+
+    def reordered(plate, *args):
+        bottom = footer(plate, *args)
+        if second == "another_line":
+            plate.texts.reverse()
+        return bottom
+
+    monkeypatch.setattr(branch_chart._Sheet, "finish", finish_with_years)
+    monkeypatch.setattr(branch_chart.Plate, "footer", reordered)
+    sheet = lay(family, "page")
+    assert len(passes) == 2
+    lines = [text.text for text in sheet.pages[0].texts]
+    if second == "too_small":
+        assert sheet.years_left_out == 1
+        assert "The footer has no room to explain the signs and missing years." in sheet.warnings
+    elif second == "zero":
+        assert sheet.years_left_out == 0 and "" not in lines and left_out_note(1, "en") not in lines
+    else:
+        assert sheet.years_left_out == 2 and left_out_note(2, "en") in lines
